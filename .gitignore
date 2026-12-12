@@ -77,3 +77,7 @@ __pycache__/
 
 /result
 /result-*
+
+# Engine checkouts consumed by ci/windows/Build-Driver.ps1 (formerly submodules)
+/dxvk-helios/
+/vkd3d-proton-helios/

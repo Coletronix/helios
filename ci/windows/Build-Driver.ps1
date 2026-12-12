@@ -1,8 +1,15 @@
+#Requires -Version 7.0
+# PowerShell 7 is required: Windows PowerShell 5.1 turns native stderr (for
+# example rustup's "info:" lines) into terminating errors under
+# $ErrorActionPreference = "Stop" whenever the output is redirected.
 param(
     [Parameter(Mandatory)][string]$RepoRoot,
     [Parameter(Mandatory)][string]$OutputDir,
     [ValidateSet("Debug", "Release")][string]$Configuration = "Release",
-    [string]$BuildRoot = "C:\helios-build"
+    [string]$BuildRoot = "C:\helios-build",
+    # Local iteration: keep existing DXVK/vkd3d engine build directories and let
+    # ninja rebuild only what changed, instead of deleting and reconfiguring them.
+    [switch]$ReuseEngines
 )
 
 Set-StrictMode -Version Latest
@@ -52,8 +59,13 @@ foreach ($architecture in @("x64", "x86")) {
     $nativeFile = Join-Path $RepoRoot "ci\windows\$nativeName"
     $dxvkBuild = Join-Path $BuildRoot "$Configuration\dxvk-$architecture"
     $vkd3dBuild = Join-Path $BuildRoot "$Configuration\vkd3d-$architecture"
-    foreach ($directory in @($dxvkBuild, $vkd3dBuild)) {
-        if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+    $reuse = $ReuseEngines -and
+        (Test-Path -LiteralPath (Join-Path $dxvkBuild "build.ninja")) -and
+        (Test-Path -LiteralPath (Join-Path $vkd3dBuild "build.ninja"))
+    if (-not $reuse) {
+        foreach ($directory in @($dxvkBuild, $vkd3dBuild)) {
+            if (Test-Path -LiteralPath $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
+        }
     }
     $dxvkCppArgs = @(
         "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
@@ -64,22 +76,26 @@ foreach ($architecture in @("x64", "x86")) {
         "-Wno-c++20-extensions"
         "-Wno-unused-const-variable"
     ) -join " "
-    & meson.exe setup $dxvkBuild $dxvkSource `
-        --native-file $nativeFile --buildtype $mesonBuildType -Db_vscrt=mt `
-        "-Dcpp_args=$dxvkCppArgs" "-Dc_args=/FI$compatHeader" `
-        -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false `
-        -Denable_d3d11=true -Denable_dxgi=true
-    if ($LASTEXITCODE -ne 0) { throw "DXVK $architecture meson setup failed with exit code $LASTEXITCODE." }
+    if (-not $reuse) {
+        & meson.exe setup $dxvkBuild $dxvkSource `
+            --native-file $nativeFile --buildtype $mesonBuildType -Db_vscrt=mt `
+            "-Dcpp_args=$dxvkCppArgs" "-Dc_args=/FI$compatHeader" `
+            -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false `
+            -Denable_d3d11=true -Denable_dxgi=true
+        if ($LASTEXITCODE -ne 0) { throw "DXVK $architecture meson setup failed with exit code $LASTEXITCODE." }
+    }
     & meson.exe compile -C $dxvkBuild
     if ($LASTEXITCODE -ne 0) { throw "DXVK $architecture build failed with exit code $LASTEXITCODE." }
 
     # Static CRT for BOTH engines, so no VC++ redistributable is needed on the
     # target: DXVK and vkd3d are /MT, and the umd/umd12 crates are crt-static.
     # clang-cl uses the MSVC ABI; MinGW archives cannot be linked here.
-    & meson.exe setup $vkd3dBuild $vkd3dSource `
-        --native-file $nativeFile --buildtype $mesonBuildType -Db_vscrt=mt `
-        -Denable_tests=false "-Dc_args=-Wno-error=incompatible-pointer-types"
-    if ($LASTEXITCODE -ne 0) { throw "vkd3d $architecture meson setup failed with exit code $LASTEXITCODE." }
+    if (-not $reuse) {
+        & meson.exe setup $vkd3dBuild $vkd3dSource `
+            --native-file $nativeFile --buildtype $mesonBuildType -Db_vscrt=mt `
+            -Denable_tests=false "-Dc_args=-Wno-error=incompatible-pointer-types"
+        if ($LASTEXITCODE -ne 0) { throw "vkd3d $architecture meson setup failed with exit code $LASTEXITCODE." }
+    }
     & meson.exe compile -C $vkd3dBuild helios_d3d12_static
     if ($LASTEXITCODE -ne 0) { throw "vkd3d $architecture static engine build failed with exit code $LASTEXITCODE." }
     $engineBuilds[$architecture] = @{ dxvk = $dxvkBuild; vkd3d = $vkd3dBuild }

@@ -2,6 +2,9 @@
 # (recompiling core/alloc for the kernel target). rust-src supplies the std
 # sources build-std consumes.
 [toolchain]
-channel = "nightly"
+# Pinned to the toolchain locked in winboat-devenv (config/provision.lock.json).
+# A bare "nightly" makes rustup auto-install whatever nightly is current, which
+# local builds outside CI (no RUST_TOOLCHAIN override) then silently use.
+channel = "nightly-2026-07-14"
 components = ["rust-src", "clippy", "rustfmt"]
 targets = ["x86_64-pc-windows-msvc"]
