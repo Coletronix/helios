@@ -64,14 +64,10 @@ pub fn map_cache_to_mm(map_cache: u32) -> _MEMORY_CACHING_TYPE::Type {
     }
 }
 
-/// Pick the effective cache type: honor the ICD's request if valid, else the host's.
+/// Pick the effective cache type: the ICD's request, but never more cached than
+/// the host's `map_info`. See [`helios_kmd_logic::effective_map_cache`].
 pub fn effective_map_cache(requested: u32, host: u32) -> u32 {
-    match requested {
-        VIRTIO_GPU_MAP_CACHE_CACHED | VIRTIO_GPU_MAP_CACHE_WC | VIRTIO_GPU_MAP_CACHE_UNCACHED => {
-            requested
-        }
-        _ => host,
-    }
+    helios_kmd_logic::effective_map_cache(requested, host)
 }
 
 /// Build an MDL over the page-aligned guest-physical range `[gpa, gpa + size)` (a
