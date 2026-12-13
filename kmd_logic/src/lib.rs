@@ -1025,8 +1025,96 @@ pub fn choose_device_local_memory_type(
     fallback.map(MemoryTypeChoice::Downgraded)
 }
 
+/// `VIRTIO_GPU_MAP_CACHE_CACHED`. Mirrors `helios_protocol` (this crate stays
+/// dependency-free); `map_cache_constants_match_virtio_gpu` pins the values.
+pub const MAP_CACHE_CACHED: u32 = 0x01;
+/// `VIRTIO_GPU_MAP_CACHE_UNCACHED`.
+pub const MAP_CACHE_UNCACHED: u32 = 0x02;
+/// `VIRTIO_GPU_MAP_CACHE_WC`.
+pub const MAP_CACHE_WC: u32 = 0x03;
+
+/// How much CPU caching a `VIRTIO_GPU_MAP_CACHE_*` mode allows (higher = more),
+/// or `None` for a value that is not a mapping mode.
+fn map_cache_rank(map_cache: u32) -> Option<u8> {
+    match map_cache {
+        MAP_CACHE_UNCACHED => Some(0),
+        MAP_CACHE_WC => Some(1),
+        MAP_CACHE_CACHED => Some(2),
+        _ => None,
+    }
+}
+
+/// The cache mode a `HELIOS_ESCAPE_MAP_BLOB` user view is created with.
+///
+/// The host's `map_info` (from `RESOURCE_MAP_BLOB`) is an UPPER bound: the ICD
+/// may ask for a less-cached view than the host reports (e.g. WC for a cached
+/// blob), but never a more-cached one. A cached view of a blob the host maps WC
+/// or uncached is a conflicting WB alias: on a host GPU that does not snoop CPU
+/// caches (non-LLC Intel iGPUs such as Meteor/Arrow Lake), GPU writes are never
+/// seen through it. That is how the Venus fence/semaphore feedback slots went
+/// stale there (every `vkWaitForFences` after the first timed out, device
+/// teardown hung, and the IddCx host process was killed), and GPU-written
+/// buffers read back stale data. The ICD asks for CACHED because Venus adds
+/// HOST_CACHED to the first coherent memory type when the host has no
+/// coherent+cached type, so the request alone cannot be trusted.
+///
+/// An unrecognised host value keeps the previous behaviour (honour a valid
+/// request); an unrecognised request means "whatever the host says".
+pub fn effective_map_cache(requested: u32, host: u32) -> u32 {
+    match (map_cache_rank(requested), map_cache_rank(host)) {
+        (Some(r), Some(h)) => {
+            if r <= h {
+                requested
+            } else {
+                host
+            }
+        }
+        (Some(_), None) => requested,
+        (None, _) => host,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn map_cache_constants_match_virtio_gpu() {
+        // virtio-gpu spec: VIRTIO_GPU_MAP_CACHE_{CACHED,UNCACHED,WC} = 1, 2, 3.
+        assert_eq!(
+            (
+                super::MAP_CACHE_CACHED,
+                super::MAP_CACHE_UNCACHED,
+                super::MAP_CACHE_WC
+            ),
+            (0x01, 0x02, 0x03)
+        );
+    }
+
+    #[test]
+    fn effective_map_cache_never_exceeds_host_caching() {
+        use super::{
+            effective_map_cache, MAP_CACHE_CACHED as C, MAP_CACHE_UNCACHED as U, MAP_CACHE_WC as W,
+        };
+        // The non-LLC Intel case: Venus synthesised HOST_CACHED, host says WC.
+        assert_eq!(effective_map_cache(C, W), W);
+        assert_eq!(effective_map_cache(C, U), U);
+        assert_eq!(effective_map_cache(W, U), U);
+        // Downgrades and exact matches are honoured.
+        assert_eq!(effective_map_cache(W, C), W);
+        assert_eq!(effective_map_cache(U, C), U);
+        assert_eq!(effective_map_cache(U, W), U);
+        for m in [C, U, W] {
+            assert_eq!(effective_map_cache(m, m), m);
+        }
+        // No (or an invalid) request: the host decides.
+        for m in [C, U, W, 0] {
+            assert_eq!(effective_map_cache(0, m), m);
+            assert_eq!(effective_map_cache(7, m), m);
+        }
+        // Unknown host value: a valid request is honoured, as before.
+        assert_eq!(effective_map_cache(W, 0), W);
+        assert_eq!(effective_map_cache(C, 0), C);
+    }
 
     // ── R1002 golden bytes ────────────────────────────────────────────────
     //
