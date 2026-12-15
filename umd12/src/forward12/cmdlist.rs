@@ -22,7 +22,7 @@
 //! | slot | counter | why |
 //! |---|---|---|
 //! | `pfnOMSetDepthBounds` | `L3aDepthBoundsDefaultDropped` / `L3aDepthBoundsRefused` | `caps12.rs` reports `DepthBoundsTestSupported = 0`. ⛔ **Two counters, because the runtime calls this slot after EVERY reset** — see [`om_set_depth_bounds`] |
-//! | `pfnSetSamplePositions` | `L3aSamplePositionsRefused` | `ProgrammableSamplePositionsTier = NONE` **and** the engine's own body is a `FIXME(...) stub!` |
+//! | `pfnSetSamplePositions` | `L3aSamplePositionsDropped` | the engine's own body is a `FIXME(...) stub!`; the cap is TIER_1 only so the runtime accepts sub-rect render-pass resolves (`caps12.rs`) |
 //! | `pfnOmSetAlphaBlendFactor` | `L3aAlphaBlendFactorRetired` | RETIRED by Microsoft; `pfnOmSetBlendFactor`'s component `[3]` replaced it |
 //!
 //! `pfnExecuteIndirect` forwards signatures created by `queue::create_command_signature`.
@@ -1241,30 +1241,38 @@ unsafe extern "system" fn om_set_depth_bounds(
     }
 }
 
-/// `pfnSetSamplePositions` — **REFUSED**, `L3aSamplePositionsRefused`.
+/// `pfnSetSamplePositions` — **DROPPED**, `L3aSamplePositionsDropped`.
 ///
-/// ⛔ **Two independent reasons, and the second one is decisive.**
+/// ⚠ Reachable since `caps12.rs` reports `ProgrammableSamplePositionsTier =
+/// TIER_1`. That cap exists for the runtime's render-pass resolve validation,
+/// not for this slot: the engine's own body is a stub —
+/// `d3d12_command_list_SetSamplePositions` is `FIXME("... stub!\n")` and
+/// nothing else — so forwarding would discard the positions just the same.
 ///
-/// 1. `caps12.rs:572` reports `ProgrammableSamplePositionsTier = NONE`, so no
-///    application should reach this slot at all.
-/// 2. ⛔ The engine's own body is a stub — `d3d12_command_list_SetSamplePositions`
-///    is `FIXME("... stub!\n")` and nothing else
-///    (`vkd3d-proton-helios/libs/vkd3d/command.c:18063-18068`). Forwarding would
-///    be fake success: the call would return, the positions would be discarded,
-///    and no counter anywhere would say so.
-///
-/// ⚠ The array is never read, which is why this body validates neither
-/// `num_samples_per_pixel` nor `num_pixels` — there is no read to guard.
+/// A call with `num_samples_per_pixel == 0` or `num_pixels == 0` (or a null
+/// array) restores the default pattern, which is what the engine already uses:
+/// that is honoured, not dropped, and is not counted. Anything else is counted
+/// and logged once, so an app relying on custom positions is visible.
 ///
 /// # Safety
 /// Trivially safe: no argument is dereferenced.
 unsafe extern "system" fn set_sample_positions(
     _h_list: ddi12::D3D12DDI_HCOMMANDLIST,
-    _num_samples_per_pixel: ddi12::UINT,
-    _num_pixels: ddi12::UINT,
-    _sample_positions: *mut ddi12::D3D12DDI_SAMPLE_POSITION,
+    num_samples_per_pixel: ddi12::UINT,
+    num_pixels: ddi12::UINT,
+    sample_positions: *mut ddi12::D3D12DDI_SAMPLE_POSITION,
 ) {
-    note_refusal(&L3A_REFUSALS.sample_positions_refused);
+    if num_samples_per_pixel == 0 || num_pixels == 0 || sample_positions.is_null() {
+        return;
+    }
+    L3A_REFUSALS.sample_positions_dropped.bump();
+    if L3A_REFUSALS.sample_positions_dropped.get() == 1 {
+        log_error!(
+            "SetSamplePositions: {num_samples_per_pixel} sample(s) x {num_pixels} pixel(s) \
+             dropped -- the engine has no programmable sample positions; the default \
+             pattern stays in effect (logged once)"
+        );
+    }
 }
 
 /// `pfnOmSetAlphaBlendFactor` — **RETIRED**, `L3aAlphaBlendFactorRetired`.
@@ -2124,14 +2132,11 @@ pub(crate) struct L3aRefusals {
     /// fully, so if this ever moves the fix is to flip the cap and forward two
     /// floats.
     depth_bounds_refused: RefusalCounter,
-    /// `pfnSetSamplePositions` — refused for two reasons:
-    /// `ProgrammableSamplePositionsTier = NONE`, and the engine's own body is a
-    /// `FIXME(... stub!)`.
-    ///
-    /// ⛔ **Expected 0**, and unlike `DepthBoundsRefused` a non-zero reading does
-    /// **not** make this a cap flip away from working — the second reason has to
-    /// be fixed in vkd3d first, and forwarding meanwhile would be fake success.
-    sample_positions_refused: RefusalCounter,
+    /// `pfnSetSamplePositions` calls with custom positions, dropped because the
+    /// engine's `SetSamplePositions` is a stub. Calls restoring the default
+    /// pattern are not counted. Non-zero means an app asked for custom sample
+    /// positions and rendered with the standard ones.
+    sample_positions_dropped: RefusalCounter,
     /// `pfnOmSetAlphaBlendFactor` — the RETIRED slot, `cl[69]`.
     ///
     /// ⛔ **Expected 0, and it is an instrument about the RUNTIME.** Microsoft
@@ -2288,7 +2293,7 @@ pub(crate) static L3A_REFUSALS: L3aRefusals = L3aRefusals {
     blend_factor_defaulted: RefusalCounter::new("L3aBlendFactorDefaulted"),
     pipeline_state_unresolved: RefusalCounter::new("L3aPipelineStateUnresolved"),
     depth_bounds_refused: RefusalCounter::new("L3aDepthBoundsRefused"),
-    sample_positions_refused: RefusalCounter::new("L3aSamplePositionsRefused"),
+    sample_positions_dropped: RefusalCounter::new("L3aSamplePositionsDropped"),
     alpha_blend_factor_retired: RefusalCounter::new("L3aAlphaBlendFactorRetired"),
     list9_unavailable: RefusalCounter::new("L3aList9Unavailable"),
     index_buffer_strip_cut_unknown: RefusalCounter::new("L3aIndexBufferStripCutUnknown"),
@@ -2348,7 +2353,7 @@ pub(crate) static REFUSALS: &[&RefusalCounter] = &[
     &L3A_REFUSALS.blend_factor_defaulted,
     &L3A_REFUSALS.pipeline_state_unresolved,
     &L3A_REFUSALS.depth_bounds_refused,
-    &L3A_REFUSALS.sample_positions_refused,
+    &L3A_REFUSALS.sample_positions_dropped,
     &L3A_REFUSALS.alpha_blend_factor_retired,
     &L3A_REFUSALS.list9_unavailable,
     &L3A_REFUSALS.index_buffer_strip_cut_unknown,

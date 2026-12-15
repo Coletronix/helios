@@ -184,8 +184,8 @@ mod v {
         D3D12DDI_CROSS_NODE_SHARING_TIER_D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
     pub(super) const HEAP_TIER_2: D3D12DDI_RESOURCE_HEAP_TIER =
         D3D12DDI_RESOURCE_HEAP_TIER_D3D12DDI_RESOURCE_HEAP_TIER_2;
-    pub(super) const SAMPLE_POSITIONS_NONE: D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER =
-        D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+    pub(super) const SAMPLE_POSITIONS_TIER_1: D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER =
+        D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
     pub(super) const QUEUE_FLAG_NONE: D3D12DDI_COMMAND_QUEUE_FLAGS =
         D3D12DDI_COMMAND_QUEUE_FLAGS_D3D12DDI_COMMAND_QUEUE_FLAG_NONE;
     /// ⛔⛔ `D3D12DDI_COMMAND_QUEUE_FLAGS` IS NOT `D3D12_COMMAND_LIST_SUPPORT_FLAGS`.
@@ -841,7 +841,21 @@ unsafe fn d3d12_options(a: &ddi12::D3D12DDIARG_GETCAPS, data_size: usize) -> Hre
         // implements `OMSetDepthBounds` fully), and count the PSO field in
         // `pso.rs` so the contradiction is observable rather than argued.
         DepthBoundsTestSupported: 0,
-        ProgrammableSamplePositionsTier: v::SAMPLE_POSITIONS_NONE,
+        // ⭐ RAISED NONE -> TIER_1, 2026-12-15, for the runtime's render-pass
+        // validation, NOT for sample positions. On a NOT_SUPPORTED device the
+        // D3D12 runtime fails `BeginRenderPass` whenever an ENDING_ACCESS_RESOLVE
+        // has a non-empty `SrcRect` (#1214 RENDER_PASS_UNSUPPORTED_RESOLVE),
+        // which poisons the list: `Close()` returns E_FAIL and the app gives up.
+        // Unity 6 (URP, MSAA) does exactly that on its first frames. The engine
+        // already performs region resolves itself (vkd3d `command.c`, the
+        // `SrcRect` != framebuffer fallback to `vkCmdResolveImage`).
+        //
+        // ⚠ The cost: `pfnSetSamplePositions` becomes reachable and still cannot
+        // be honoured — vkd3d's `SetSamplePositions` is a stub. Custom positions
+        // are dropped and counted (`L3aSamplePositionsDropped`); rendering uses
+        // the standard pattern. Wrong-but-close for the few apps that use them,
+        // against a hard failure for every app that resolves a sub-rect.
+        ProgrammableSamplePositionsTier: v::SAMPLE_POSITIONS_TIER_1,
         // ⭐ RAISED 0 -> 1, 2026-08-06. Engine: 1
         // (`baselines/d3d12-caps.csv:32`), and every slot the cap names is a real
         // forward: `forward12/fence.rs`'s `create_query_heap` calls

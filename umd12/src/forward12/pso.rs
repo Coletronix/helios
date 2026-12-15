@@ -539,10 +539,10 @@ fn sub_state_private_size() -> ddi12::SIZE_T {
 ///
 /// ⚠ Every sub-state desc, every shader arg and the PSO arg carry a
 /// `D3D12DDI_LIBRARY_REFERENCE_0010 { hLibrary, PipelineIndex }`. A non-null
-/// `hLibrary` means the runtime is asking this object to come out of a
-/// **pipeline library**, which this lane refuses wholesale (see
-/// [`create_pipeline_library`]). Counted here so the refusal upstream is
-/// visible at the objects it affects, not only at the library itself.
+/// `hLibrary` means the runtime is loading this object out of a **pipeline
+/// library**. Libraries here are empty (see [`create_pipeline_library`]), so
+/// the reference is ignored and the object is built from its full desc, which
+/// the runtime always supplies. Counted so library traffic is visible.
 fn note_library_reference(reference: &ddi12::D3D12DDI_LIBRARY_REFERENCE_0010) {
     if !reference.hLibrary.pDrvPrivate.is_null() {
         note_refusal(&L6_REFUSALS.library_reference_ignored);
@@ -2199,40 +2199,46 @@ unsafe extern "system" fn destroy_pipeline_state(
 }
 
 // ---------------------------------------------------------------------------
-// (e) Pipeline libraries — 6 slots, REFUSED
+// (e) Pipeline libraries — 6 slots, ACCEPTED AS EMPTY
 // ---------------------------------------------------------------------------
 //
 // ⭐ **A pipeline library is a PSO CACHE, and vkd3d has its own.**
 // `DDI_REFERENCE.md` §9.9: *"Pipeline libraries … map to `ID3D12PipelineLibrary`"*
 // — an engine object this bridge does not expose, sitting on top of a caching
 // layer (`libs/vkd3d/cache.c`) vkd3d drives itself from `VkPipelineCache`. So
-// implementing them here would be a second cache in front of a first one, and
-// the only thing it would buy is the app's ability to persist a blob across
-// runs.
+// the driver-side half of a library holds nothing: every slot below succeeds
+// and stores nothing, and the serialized driver blob is zero bytes.
 //
-// ⛔ **Refusing is checked against the `pfnFillDDITable` lesson, not assumed
-// safe.** That lesson — refusing an unknown table type LOST THE DEVICE
-// (`lib.rs`'s `FillDDITableUnknownType`) — is the standing warning that
-// "refuse" is not automatically the safe direction. It does not transfer here,
-// and the reason is structural rather than hopeful: `ID3D12Device1::CreatePipelineLibrary`
-// is documented to return `E_NOTIMPL` when the driver does not support
-// libraries, and the D3D12 runtime's own contract is that an application then
-// falls back to creating PSOs directly. The failure is delivered to the app that
-// asked, through an `HRESULT` **the DDI defines** — four of these six slots
-// return one — rather than to the device.
+// ⛔ **Refusing LOSES THE DEVICE — measured, 2026-12-15.** These slots used to
+// return `E_NOTIMPL` on the theory that the runtime hands the failure back to
+// the application. It does not. Agility SDK 1.618.1 (`D3D12Core.dll`, public
+// symbols), `CLibrary::FinalConstruct`: on DDI version 2+ it calls
+// `pfnCreatePipelineLibrary` for every `ID3D12Device1::CreatePipelineLibrary`,
+// and the only results it tolerates are `S_OK` and — when the app passed a
+// serialized blob — `E_INVALIDARG`, which it turns into
+// `D3D12_ERROR_DRIVER_VERSION_MISMATCH` for the app. Anything else goes to
+// `CDevice::ProcessDriverErrors`, which removes the device with
+// `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (887A0020). Unity 6 creates a library
+// right after its first descriptor heaps, so every Unity 6 D3D12 title died
+// 3 s after launch ("Device removed reason (887a0020)").
 //
-// ⚠ What makes it visible when it happens: `L6PipelineLibraryRefused` counts the
-// requests, and `L6LibraryReferenceIgnored` counts every sub-state, shader or
-// PSO create that arrived carrying a `LibraryReference` — i.e. the downstream
-// effect, at the objects it affects.
+// ⭐ **Why empty is correct, not merely survivable.** The runtime keeps the
+// library's name → PSO map itself (`CLibrary`'s `std::map<std::wstring,
+// LibraryEntry>`): `StorePipeline` duplicates and `LoadGraphicsPipeline` misses
+// are decided there, never here. A load that hits arrives as an ordinary
+// `pfnCreatePipelineState` carrying the full desc plus a `LibraryReference`,
+// which [`create_pipeline_state`] already compiles from the desc and counts in
+// `L6LibraryReferenceIgnored`. vkd3d's own cache makes that compile cheap.
+//
+// ⚠ What makes it visible: `L6PipelineLibraryCreated` counts libraries, and
+// `L6LibraryReferenceIgnored` counts the loads that went through them.
 
 /// `pfnCalcPrivatePipelineLibrarySize`.
 ///
-/// ⚠ Answers **one machine word**, not 0. A driver that refuses `CreateX` must
-/// still return a size `CalcPrivateXSize` and `CreateX` agree on: the runtime
-/// allocates before it calls, and a zero-byte private region with a create that
-/// writes anything is the R702/§12-rule-16 class of heap corruption. Nothing is
-/// written into it, but the word exists.
+/// ⚠ Answers **one machine word**, not 0. The runtime allocates the private
+/// region before it calls create, and [`create_pipeline_library`] writes that
+/// word (a null marker) — a zero-byte region with a create that writes anything
+/// is the R702/§12-rule-16 class of heap corruption.
 ///
 /// # Safety
 /// As [`calc_private_element_layout_size`].
@@ -2243,7 +2249,12 @@ unsafe extern "system" fn calc_private_pipeline_library_size(
     core::mem::size_of::<*mut c_void>() as ddi12::SIZE_T
 }
 
-/// `pfnCreatePipelineLibrary` — refused, with the `HRESULT` the DDI provides.
+/// `pfnCreatePipelineLibrary` — an empty library, `S_OK`.
+///
+/// Accepts any incoming blob: the only blob this driver ever serializes is the
+/// zero-byte one from [`calc_serialized_library_size`], and a blob written by a
+/// different driver still holds nothing this driver would read. The runtime
+/// validates its own header (adapter, driver version) before it gets here.
 ///
 /// # Safety
 /// `h_library`'s `pDrvPrivate`, when non-null, must address the machine word
@@ -2255,8 +2266,7 @@ unsafe extern "system" fn create_pipeline_library(
 ) -> ddi12::HRESULT {
     if !h_library.pDrvPrivate.is_null() {
         // SAFETY: non-null per the check, and it is the word the paired
-        // calc-size sized. Nulling it leaves a refused create with a clear
-        // handle rather than stale garbage.
+        // calc-size sized.
         unsafe {
             core::ptr::write(
                 h_library.pDrvPrivate.cast::<*mut c_void>(),
@@ -2264,14 +2274,11 @@ unsafe extern "system" fn create_pipeline_library(
             )
         };
     }
-    note_refusal(&L6_REFUSALS.pipeline_library_refused);
-    helios_umd_common::hr::E_NOTIMPL
+    note_refusal(&L6_REFUSALS.pipeline_library_created);
+    S_OK
 }
 
-/// `pfnDestroyPipelineLibrary` — nothing was ever created, so nothing is freed.
-///
-/// ⚠ Still counted: reaching this means the runtime believes a library exists,
-/// which contradicts [`create_pipeline_library`] having refused every one.
+/// `pfnDestroyPipelineLibrary` — the library owns nothing, so nothing is freed.
 ///
 /// # Safety
 /// Trivially safe: the handle is not dereferenced.
@@ -2279,10 +2286,10 @@ unsafe extern "system" fn destroy_pipeline_library(
     _h_device: ddi12::D3D12DDI_HDEVICE,
     _h_library: ddi12::D3D12DDI_HPIPELINELIBRARY,
 ) {
-    note_refusal(&L6_REFUSALS.pipeline_library_unexpected);
 }
 
-/// `pfnAddPipelineStateToLibrary` — refused.
+/// `pfnAddPipelineStateToLibrary` — nothing to record driver-side; the runtime
+/// keeps the name and the PSO.
 ///
 /// # Safety
 /// Trivially safe: no handle is dereferenced.
@@ -2292,15 +2299,11 @@ unsafe extern "system" fn add_pipeline_state_to_library(
     _h_pipeline_state: ddi12::D3D12DDI_HPIPELINESTATE,
     _pipeline_index: ddi12::UINT,
 ) -> ddi12::HRESULT {
-    note_refusal(&L6_REFUSALS.pipeline_library_refused);
-    helios_umd_common::hr::E_NOTIMPL
+    S_OK
 }
 
-/// `pfnCalcSerializedLibrarySize` — nothing to serialize.
-///
-/// ⚠ Returns 0 rather than a placeholder: this is a byte count for a blob that
-/// does not exist, and any non-zero answer would make the runtime allocate a
-/// buffer and then call [`serialize_library`], which refuses.
+/// `pfnCalcSerializedLibrarySize` — the driver's share of a serialized library
+/// is zero bytes.
 ///
 /// # Safety
 /// Trivially safe: no handle is dereferenced.
@@ -2308,22 +2311,20 @@ unsafe extern "system" fn calc_serialized_library_size(
     _h_device: ddi12::D3D12DDI_HDEVICE,
     _h_library: ddi12::D3D12DDI_HPIPELINELIBRARY,
 ) -> ddi12::SIZE_T {
-    note_refusal(&L6_REFUSALS.pipeline_library_refused);
     0
 }
 
-/// `pfnSerializeLibrary` — refused.
+/// `pfnSerializeLibrary` — writes the zero bytes
+/// [`calc_serialized_library_size`] promised.
 ///
 /// # Safety
-/// Trivially safe: `p_blob` is not dereferenced, which is the whole of the
-/// refusal.
+/// Trivially safe: `p_blob` is not dereferenced.
 unsafe extern "system" fn serialize_library(
     _h_device: ddi12::D3D12DDI_HDEVICE,
     _h_library: ddi12::D3D12DDI_HPIPELINELIBRARY,
     _p_blob: *mut c_void,
 ) -> ddi12::HRESULT {
-    note_refusal(&L6_REFUSALS.pipeline_library_refused);
-    helios_umd_common::hr::E_NOTIMPL
+    S_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -2415,9 +2416,9 @@ pub(crate) struct L6Refusals {
     /// where the runtime asked for them not to be.
     pub(crate) depth_stencil_face_enable_folded: RefusalCounter,
     /// An object arrived carrying a non-null `LibraryReference::hLibrary`, i.e.
-    /// the runtime asked for it to come out of a pipeline library this lane
-    /// refuses. ⚠ Expected 0 while `L6PipelineLibraryRefused` is also 0; the
-    /// two move together.
+    /// the runtime loaded it out of a pipeline library. Not a fault: libraries
+    /// are empty here, so the object is built from its desc. Expected 0 while
+    /// `L6PipelineLibraryCreated` is also 0.
     pub(crate) library_reference_ignored: RefusalCounter,
 
     // ── shaders (c), bumped from `shaders.rs` ──────────────────────────────
@@ -2572,15 +2573,10 @@ pub(crate) struct L6Refusals {
     pub(crate) pso_engine_failed: RefusalCounter,
 
     // ── pipeline libraries (e) ─────────────────────────────────────────────
-    /// A pipeline-library slot was called and refused with `E_NOTIMPL`. ⚠
-    /// Expected 0 on dwm and on most apps; non-zero means an application is
-    /// asking for a persistent PSO cache and falling back to direct creation.
-    pub(crate) pipeline_library_refused: RefusalCounter,
-    /// `pfnDestroyPipelineLibrary` on a library that was never created. ⛔
-    /// Expected 0 — [`create_pipeline_library`] refuses every one, so reaching
-    /// the destroy means the runtime tracked a library this driver does not
-    /// have.
-    pub(crate) pipeline_library_unexpected: RefusalCounter,
+    /// `pfnCreatePipelineLibrary` calls, each answered with an empty library.
+    /// Not a refusal: counted so a log shows which apps use libraries (Unity 6
+    /// creates one per device).
+    pub(crate) pipeline_library_created: RefusalCounter,
 
     // ── the error channel ──────────────────────────────────────────────────
     /// A `VOID` slot needed to report a failure and could not resolve the
@@ -2659,8 +2655,7 @@ pub(crate) static L6_REFUSALS: L6Refusals = L6Refusals {
     pso_view_instancing_refused: RefusalCounter::new("L6PsoViewInstancingRefused"),
     pso_no_device2: RefusalCounter::new("L6PsoNoDevice2"),
     pso_engine_failed: RefusalCounter::new("L6PsoEngineFailed"),
-    pipeline_library_refused: RefusalCounter::new("L6PipelineLibraryRefused"),
-    pipeline_library_unexpected: RefusalCounter::new("L6PipelineLibraryUnexpected"),
+    pipeline_library_created: RefusalCounter::new("L6PipelineLibraryCreated"),
     set_error_no_device: RefusalCounter::new("L6SetErrorNoDevice"),
     set_error_cb_absent: RefusalCounter::new("L6SetErrorCbAbsent"),
     no_device: RefusalCounter::new("L6NoDevice"),
@@ -2702,8 +2697,7 @@ pub(crate) static REFUSALS: &[&RefusalCounter] = &[
     &L6_REFUSALS.pso_view_instancing_refused,
     &L6_REFUSALS.pso_no_device2,
     &L6_REFUSALS.pso_engine_failed,
-    &L6_REFUSALS.pipeline_library_refused,
-    &L6_REFUSALS.pipeline_library_unexpected,
+    &L6_REFUSALS.pipeline_library_created,
     &L6_REFUSALS.set_error_no_device,
     &L6_REFUSALS.set_error_cb_absent,
     &L6_REFUSALS.no_device,
