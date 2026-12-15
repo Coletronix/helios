@@ -172,6 +172,17 @@ impl MappingTable {
         // the lock. Release is now a Drop obligation.
     }
 
+    /// True if ANY device still has a user view of `resource_id`. Gates the
+    /// release of a window range deferred at DestroyAllocation
+    /// (`ctrl::release_window_if_unmapped`).
+    pub fn has_resource(&self, resource_id: u32) -> bool {
+        self.entries
+            .lock()
+            .as_slice()
+            .iter()
+            .any(|m| m.resource_id == resource_id)
+    }
+
     /// Current live-mapping count (QUERY_STATS v2).
     pub fn live(&self) -> u32 {
         self.entries.lock().len() as u32
@@ -204,7 +215,11 @@ impl MappingTable {
     /// `out` is a caller-provided stack array so nothing allocates here, and it
     /// is deliberately small — a large on-stack collection of ALL entries is
     /// what the one-at-a-time version was avoiding, and that reason still holds.
-    pub fn drain_for(&self, owner: usize, out: &mut [(u64, usize)]) -> usize {
+    ///
+    /// Each entry is `(user_va, mdl, resource_id)`; the id lets the caller
+    /// release a window range deferred for that resource once its last view is
+    /// gone.
+    pub fn drain_for(&self, owner: usize, out: &mut [(u64, usize, u32)]) -> usize {
         if out.is_empty() {
             return 0;
         }
@@ -216,7 +231,7 @@ impl MappingTable {
                 // swap_remove moves the last element into slot i, so do NOT
                 // advance — it has not been tested yet.
                 let m = entries.swap_remove(i);
-                out[n] = (m.user_va, m.mdl);
+                out[n] = (m.user_va, m.mdl, m.resource_id);
                 n += 1;
             } else {
                 i += 1;

@@ -22,6 +22,7 @@ pub mod edid;
 pub mod external_memory;
 pub mod producer_completion;
 pub mod execution_completion;
+pub mod window_alloc;
 
 /// Fixed-phase scheduling for the synthetic 60 Hz CRTC heartbeat.
 ///

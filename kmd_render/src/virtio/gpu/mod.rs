@@ -131,10 +131,15 @@ pub(crate) const MAX_BLOBS: usize = 8192;
 pub(super) const MAX_RESOURCES: usize = 16384;
 /// Max concurrently-tracked virtio-gpu contexts (one per live device, generous).
 const MAX_CONTEXTS: usize = 1024;
-/// Max coalescing free ranges in the window allocator's free list. Overflow
-/// drops the freed range (leaks window offset space) — counted in
-/// `WINDOW_RANGE_DROPS`.
-const MAX_WINDOW_RANGES: usize = 1024;
+/// Max window ranges held back by the deferred-free quarantine (a shared blob's
+/// range whose allocation was destroyed while some process still had it
+/// mapped). A range stays parked only while the mapping table holds a view of
+/// its resource, so the live count is bounded by `MAX_MAPPINGS`; the slack
+/// covers retires racing their own check. Full = the range is leaked, counted
+/// in `WINDOW_DEFER_LEAKS`, and should be unreachable. The free list's size is
+/// derived from `MAX_BLOBS` plus this (see `WindowAllocator::new`), so it cannot
+/// overflow either.
+const MAX_DEFERRED_WINDOW_RANGES: usize = crate::mapping::MAX_MAPPINGS_CAP as usize + 64;
 /// Per-map size cap (also bounds the `IoAllocateMdl` ULONG length on the caller).
 const MAX_BLOB_MAP_BYTES: u64 = 256 << 20;
 
@@ -244,12 +249,6 @@ struct BlobSlot {
     map_len: u64,
 }
 
-/// A free span in the host-visible window's offset space (bump + coalescing free).
-#[derive(Clone, Copy)]
-struct WindowRange {
-    offset: u64,
-    len: u64,
-}
 
 /// Point-in-time occupancy snapshot of the bounded tables (see
 /// [`VirtioGpu::table_stats`]); consumed by `HELIOS_ESCAPE_QUERY_STATS`.
@@ -1652,128 +1651,102 @@ pub(crate) static D3D12_EXACT_WATERMARK_USED: AtomicU32 = AtomicU32::new(0);
 /// cannot wrap in the machine's lifetime.
 const WIRE_FENCE_INSTANCE_STRIDE: u64 = 1 << 32;
 
-/// The KMD's allocator for offsets inside the host-visible BAR window.
+/// The KMD's allocator for offsets inside the host-visible BAR window: a thin
+/// counting wrapper over [`helios_kmd_logic::window_alloc::WindowAllocator`],
+/// where the algorithm and its host tests live.
 ///
-/// Its three pieces — the high-water bump, the coalescing free list and the
-/// VidMm reserve — were three loose fields of `VirtioGpu`, and the reserve was
-/// installed by a plain setter two statements after `set_virtio` in StartDevice.
-/// A SECOND `reserve_window_prefix` with a larger len would silently strand
-/// every offset already issued below the new mark: `free_window_range` returns
-/// early for `offset < reserve`, so those ranges could never be recycled and
-/// nothing would say so.
+/// The reserve is immutable once any offset has been issued —
+/// [`VirtioGpu::configure_window_reserve`] refuses and counts otherwise (a
+/// second, larger reserve would strand every offset already issued below the
+/// new mark). It is a guarded setter rather than a construct-with-reserve
+/// because the reserve is computed from the window length AFTER
+/// `VirtioGpu::init` and installed under the device spinlock.
 ///
-/// The reserve is now immutable once any offset has been issued —
-/// [`VirtioGpu::configure_window_reserve`] refuses and counts otherwise. It is a
-/// guarded setter rather than a literal construct-with-reserve because the
-/// reserve is computed from the window length AFTER `VirtioGpu::init` and
-/// installed under the device spinlock, where allocating the free list's `Vec`
-/// is forbidden.
+/// Both lists are allocated in `new` (PASSIVE); `alloc`/`free`/`defer` never
+/// allocate, so they are legal under the device spinlock.
 struct WindowAllocator {
-    /// Total bytes of the host-visible window (0 if the device exposes none).
-    window_len: u64,
-    /// First `reserve` bytes are OWNED BY VIDMM (the CPU-visible BAR memory
-    /// segment, `query_adapter_info`): VidMm's segment allocator assigns offsets
-    /// there and `BuildPagingBuffer` maps each allocation's blob at the assigned
-    /// offset. This allocator never hands out or reclaims offsets below the mark.
-    reserve: u64,
-    /// Bump high-water.
-    next_offset: u64,
-    /// Coalescing free list (bounded by MAX_WINDOW_RANGES).
-    free_ranges: Vec<WindowRange>,
+    inner: helios_kmd_logic::window_alloc::WindowAllocator,
 }
 
 impl WindowAllocator {
-    /// PASSIVE only: reserves the free list up front so `alloc`/`free` under the
-    /// device spinlock never allocate.
+    /// PASSIVE only. The free list is sized from `MAX_BLOBS` (every KMD-issued
+    /// range belongs to a blob slot) plus the quarantine, which with the
+    /// logic crate's non-adjacency invariant makes a dropped free impossible.
     fn new(window_len: u64) -> Self {
         Self {
-            window_len,
-            reserve: 0,
-            next_offset: 0,
-            free_ranges: Vec::with_capacity(MAX_WINDOW_RANGES),
+            inner: helios_kmd_logic::window_alloc::WindowAllocator::new(
+                window_len,
+                MAX_BLOBS,
+                MAX_DEFERRED_WINDOW_RANGES,
+            ),
         }
     }
 
-    /// True while no offset has been issued and nothing has been freed — the
-    /// only state in which the reserve may still be set.
     fn is_pristine(&self) -> bool {
-        self.next_offset == self.reserve && self.free_ranges.is_empty()
+        self.inner.is_pristine()
     }
 
-    /// Bytes currently handed out.
+    fn set_reserve(&mut self, len: u64) -> bool {
+        self.inner.set_reserve(len)
+    }
+
+    fn reserve(&self) -> u64 {
+        self.inner.reserve
+    }
+
+    fn window_len(&self) -> u64 {
+        self.inner.window_len
+    }
+
+    /// Bytes currently handed out (deferred ranges included).
     fn used(&self) -> u64 {
-        let free: u64 = self.free_ranges.iter().map(|r| r.len).sum();
-        self.next_offset.saturating_sub(free)
+        self.inner.used()
     }
 
-    /// Allocate a page-rounded `len`-byte range: reuse a free range if one fits,
-    /// else bump the high-water mark (bounded by `window_len`).
+    /// Allocate a page-rounded `len`-byte range (first fit, else bump).
     fn alloc(&mut self, len: u64) -> Result<u64, VirtioError> {
-        if let Some(idx) = self.free_ranges.iter().position(|r| r.len >= len) {
-            let offset = self.free_ranges[idx].offset;
-            if self.free_ranges[idx].len == len {
-                self.free_ranges.swap_remove(idx);
-            } else {
-                self.free_ranges[idx].offset += len;
-                self.free_ranges[idx].len -= len;
-            }
-            return Ok(offset);
-        }
-        let offset = self.next_offset;
-        let end = match offset.checked_add(len) {
-            Some(e) if e <= self.window_len => e,
-            _ => {
-                WINDOW_ALLOC_REJECTS.fetch_add(1, Ordering::Relaxed);
-                return Err(VirtioError::OutOfMemory);
-            }
-        };
-        self.next_offset = end;
-        Ok(offset)
+        self.inner.alloc(len).ok_or_else(|| {
+            WINDOW_ALLOC_REJECTS.fetch_add(1, Ordering::Relaxed);
+            VirtioError::OutOfMemory
+        })
     }
 
-    /// Return a range: drop the high-water mark if it abuts, else coalesce into
-    /// an adjacent free range, else record a new free range (or silently leak if
-    /// the bounded free list is full — bring-up acceptable).
+    /// Return a range. VidMm-partition offsets (below the reserve) are
+    /// ignored: VidMm's segment allocator owns them, and every release path
+    /// funnels here, so this one guard keeps them out of the KMD free list.
     fn free(&mut self, offset: u64, len: u64) {
-        if len == 0 {
-            return;
+        Self::count(self.inner.free(offset, len));
+    }
+
+    /// Hold a range back under `resource_id` until
+    /// [`Self::release_deferred`]. A full quarantine leaks the range (counted)
+    /// rather than freeing it under a possibly live user view.
+    fn defer(&mut self, resource_id: u32, offset: u64, len: u64) {
+        use helios_kmd_logic::window_alloc::DeferOutcome;
+        if self.inner.defer(resource_id, offset, len) == DeferOutcome::Leaked {
+            WINDOW_DEFER_LEAKS.fetch_add(1, Ordering::Relaxed);
         }
-        // VidMm-partition offsets are owned by VidMm's segment allocator — they
-        // must never enter the KMD free list (a later KMD-side map would collide
-        // with a VidMm placement). Every release path funnels here, so this one
-        // guard covers DestroyAllocation/ReleaseBlob/teardown of VidMm-placed
-        // blobs uniformly. PRESERVED VERBATIM: it is what keeps VidMm-partition
-        // offsets out of the KMD free list.
-        if offset < self.reserve {
-            return;
-        }
-        if offset.checked_add(len) == Some(self.next_offset) {
-            self.next_offset = offset;
-            while let Some(idx) = self
-                .free_ranges
-                .iter()
-                .position(|r| r.offset.checked_add(r.len) == Some(self.next_offset))
-            {
-                let r = self.free_ranges.swap_remove(idx);
-                self.next_offset = r.offset;
+    }
+
+    fn has_deferred(&self, resource_id: u32) -> bool {
+        self.inner.has_deferred(resource_id)
+    }
+
+    /// Free everything deferred under `resource_id` (idempotent).
+    fn release_deferred(&mut self, resource_id: u32) {
+        self.inner.release_deferred(resource_id, Self::count);
+    }
+
+    fn count(outcome: helios_kmd_logic::window_alloc::FreeOutcome) {
+        use helios_kmd_logic::window_alloc::FreeOutcome;
+        match outcome {
+            FreeOutcome::Freed | FreeOutcome::Ignored => {}
+            FreeOutcome::Dropped => {
+                WINDOW_RANGE_DROPS.fetch_add(1, Ordering::Relaxed);
             }
-            return;
-        }
-        for range in &mut self.free_ranges {
-            if range.offset.checked_add(range.len) == Some(offset) {
-                range.len += len;
-                return;
+            FreeOutcome::Overlap => {
+                WINDOW_FREE_OVERLAPS.fetch_add(1, Ordering::Relaxed);
             }
-            if offset.checked_add(len) == Some(range.offset) {
-                range.offset = offset;
-                range.len += len;
-                return;
-            }
-        }
-        if self.free_ranges.len() < MAX_WINDOW_RANGES {
-            self.free_ranges.push(WindowRange { offset, len });
-        } else {
-            WINDOW_RANGE_DROPS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

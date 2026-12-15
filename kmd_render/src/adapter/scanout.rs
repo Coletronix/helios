@@ -729,6 +729,21 @@ impl AdapterContext {
             b"WnRcf",
             crate::virtio::gpu::WINDOW_RECONFIG_REFUSED.load(Ordering::Relaxed),
         );
+        // Window allocator health. All three must read 0: WnDrop = freed ranges
+        // lost to a full free list, WnOvl = refused double frees, WnDfL = ranges
+        // leaked because the deferred-free quarantine was full.
+        crate::diag::record_named_bytes(
+            b"WnDrop",
+            crate::virtio::gpu::WINDOW_RANGE_DROPS.load(Ordering::Relaxed),
+        );
+        crate::diag::record_named_bytes(
+            b"WnOvl",
+            crate::virtio::gpu::WINDOW_FREE_OVERLAPS.load(Ordering::Relaxed),
+        );
+        crate::diag::record_named_bytes(
+            b"WnDfL",
+            crate::virtio::gpu::WINDOW_DEFER_LEAKS.load(Ordering::Relaxed),
+        );
         crate::diag::record_named_bytes(
             b"WtTbl",
             crate::virtio::gpu::FENCE_WAIT_TABLE_FULL.load(Ordering::Relaxed),

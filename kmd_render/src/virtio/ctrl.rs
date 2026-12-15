@@ -1181,7 +1181,7 @@ pub fn release_blob_for_owner(
     terminal?;
     if mapped {
         let _ = resource_unmap_blob(passive, adapter, res);
-        let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
+        retire_window_range(adapter, res, map_offset, map_len);
     }
     let first_teardown = adapter
         .with_virtio(|v| v.take_live_resource(res))
@@ -1246,7 +1246,7 @@ pub fn release_blobs_for_owner(
         }
         if mapped {
             let _ = resource_unmap_blob(passive, adapter, res);
-            let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
+            retire_window_range(adapter, res, map_offset, map_len);
         }
         let first_teardown = adapter
             .with_virtio(|v| v.take_live_resource(res))
@@ -1263,6 +1263,43 @@ pub fn release_blobs_for_owner(
             adapter.read_ledger.note_alloc_retired(res);
         });
         reclaimed += 1;
+    }
+}
+
+/// Return a torn-down blob's window range, unless some process still has a
+/// user view of it.
+///
+/// A `MAP_BLOB` view is an MDL over the BAR pages at this offset in the
+/// mapping process's address space, and it outlives the blob until that
+/// process sends `RELEASE_BLOB` or its device is destroyed. That is routine
+/// for an adopted (shared) blob, whose `DestroyAllocation` may run while the
+/// creator, or another process that opened it, is still mapped. Freeing the
+/// range then let the next blob placed there be read and written through the
+/// stale view: another resource's contents, possibly another process's.
+///
+/// So the range is parked first and released only once the mapping table holds
+/// no view of `resource_id`. Park-then-check (here) against remove-then-check
+/// ([`release_window_if_unmapped`] at every mapping removal) means whichever
+/// side observes "no views" second does the release, so a concurrent removal
+/// can neither strand the range nor free it early. Resource ids are never
+/// reused, so no new view can appear.
+pub fn retire_window_range(adapter: &AdapterContext, resource_id: u32, offset: u64, len: u64) {
+    let _ = adapter.with_virtio(|v| v.defer_window_range_pub(resource_id, offset, len));
+    release_window_if_unmapped(adapter, resource_id);
+}
+
+/// Free any window range parked for `resource_id` if no user view of it
+/// remains. Called after every mapping-table removal; a no-op when nothing is
+/// parked. The parked check comes first so device teardown, which calls this
+/// once per drained view, does not rescan the whole mapping table each time.
+/// It cannot lose a release: a range parked after this check is released by
+/// the parker's own check in [`retire_window_range`].
+pub fn release_window_if_unmapped(adapter: &AdapterContext, resource_id: u32) {
+    let parked = adapter
+        .with_virtio(|v| v.has_deferred_window_pub(resource_id))
+        .unwrap_or(false);
+    if parked && !adapter.mappings.has_resource(resource_id) {
+        let _ = adapter.with_virtio(|v| v.release_deferred_window_pub(resource_id));
     }
 }
 
@@ -1289,7 +1326,7 @@ pub fn forget_allocation_blob(
     };
     if mapped {
         let _ = resource_unmap_blob(passive, adapter, resource_id);
-        let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
+        retire_window_range(adapter, resource_id, map_offset, map_len);
         return true;
     }
     false

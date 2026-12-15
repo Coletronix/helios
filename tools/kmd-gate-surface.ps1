@@ -31,7 +31,7 @@ param(
         # T4a
         'VnEncOvf', 'VnRingFt', 'VnRingWd', 'VnRingSz', 'VnMtDown', 'CpNoDrn',
         'PBTdErr', 'CtNotOurs', 'ChSzMm', 'ChSzPv', 'MapDup',
-        'PciCapOob', 'WnRcf',
+        'PciCapOob', 'WnRcf', 'WnDrop', 'WnOvl', 'WnDfL',
         # Invalid snapshot release-status queries (normal busy replies are not failures).
         'SnQrF',
         # R614. Packed (count << 8) | last_irql, so ANY nonzero value means a

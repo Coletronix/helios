@@ -1770,6 +1770,9 @@ fn escape_release_blob(
     {
         // SAFETY: PASSIVE, in the creating process; pair from a prior MAP_BLOB.
         unsafe { unmap_io_pages_from_user(user_va, mdl as wdk_sys::PMDL) };
+        // For an adopted blob whose allocation is already destroyed, this may
+        // have been the last view keeping its window range parked.
+        ctrl::release_window_if_unmapped(adapter, req.resource_id);
     }
     match ctrl::release_blob_for_owner(passive, adapter, owner, req.ctx_id, req.resource_id) {
         Ok(()) => STATUS_SUCCESS,

@@ -380,6 +380,22 @@ impl VirtioGpu {
         self.window.free(offset, len);
     }
 
+    /// Park a destroyed blob's window range under its resource id instead of
+    /// freeing it (see `ctrl::retire_window_range`).
+    pub fn defer_window_range_pub(&mut self, resource_id: u32, offset: u64, len: u64) {
+        self.window.defer(resource_id, offset, len);
+    }
+
+    /// Whether a range is parked under `resource_id`.
+    pub fn has_deferred_window_pub(&self, resource_id: u32) -> bool {
+        self.window.has_deferred(resource_id)
+    }
+
+    /// Free every range parked under `resource_id` (idempotent).
+    pub fn release_deferred_window_pub(&mut self, resource_id: u32) {
+        self.window.release_deferred(resource_id);
+    }
+
     /// Install the VidMm reserve: the first `len` bytes of the host-visible
     /// window belong to the CPU-visible BAR memory segment, so the KMD offset
     /// allocator starts past them and freed ranges inside them are never
@@ -397,9 +413,7 @@ impl VirtioGpu {
             WINDOW_RECONFIG_REFUSED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        self.window.reserve = len;
-        self.window.next_offset = len;
-        true
+        self.window.set_reserve(len)
     }
 
     /// Begin a fixed-offset (re)map of a blob at the VidMm-assigned window
@@ -436,7 +450,7 @@ impl VirtioGpu {
         if offset % BLOB_PAGE != 0
             || offset
                 .checked_add(map_len)
-                .map_or(true, |e| e > self.window.reserve)
+                .map_or(true, |e| e > self.window.reserve())
         {
             return BlobRemapBegin::Failed(VirtioError::DeviceError);
         }
@@ -481,7 +495,7 @@ impl VirtioGpu {
         for s in self.blobs.iter() {
             if s.mapped
                 && s.resource_id != keep_resource_id
-                && s.map_offset < self.window.reserve
+                && s.map_offset < self.window.reserve()
                 && s.map_offset < end
                 && s.map_offset.saturating_add(s.map_len) > offset
             {
@@ -592,7 +606,7 @@ impl VirtioGpu {
             resources_live: self.resources.len() as u32,
             contexts_live: self.contexts.len() as u32,
             window_used: self.window.used(),
-            window_len: self.window.window_len,
+            window_len: self.window.window_len(),
         }
     }
 

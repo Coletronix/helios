@@ -515,7 +515,17 @@ pub static RESOURCE_FULL_REJECTS: AtomicU32 = AtomicU32::new(0);
 /// Context tracking slots dropped because the context table was full.
 pub static CONTEXT_FULL_DROPS: AtomicU32 = AtomicU32::new(0);
 /// Freed window ranges dropped because the free list was full (leaked offsets).
+/// Must stay 0: the free list is sized from MAX_BLOBS so it cannot fill while
+/// the allocator's non-adjacency invariant holds (`helios_kmd_logic::window_alloc`).
 pub static WINDOW_RANGE_DROPS: AtomicU32 = AtomicU32::new(0);
+/// Window frees refused because the range overlaps space already free (a
+/// double free or a never-issued range). Must stay 0; the free list is left
+/// untouched instead of being corrupted.
+pub static WINDOW_FREE_OVERLAPS: AtomicU32 = AtomicU32::new(0);
+/// Window ranges LEAKED because the deferred-free quarantine was full. Freeing
+/// them instead would let the next blob placed there be read and written
+/// through a stale user view of the destroyed one.
+pub static WINDOW_DEFER_LEAKS: AtomicU32 = AtomicU32::new(0);
 /// `configure_window_reserve` refusals — offsets had already been issued. Must
 /// stay 0: a nonzero value means someone tried to move the VidMm partition out
 /// from under live mappings.

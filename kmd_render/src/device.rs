@@ -339,16 +339,20 @@ pub unsafe extern "C" fn dxgkddi_destroy_device(h_device: *mut c_void) -> NTSTAT
         // DISPATCH). One acquisition per entry was O(n) acquisitions and O(n^2)
         // comparisons, and MAX_MAPPINGS is 8192 because a DOOM level load really
         // does hold thousands.
-        let mut batch = [(0u64, 0usize); MAPPING_DRAIN_BATCH];
+        let mut batch = [(0u64, 0usize, 0u32); MAPPING_DRAIN_BATCH];
         loop {
             let n = adapter.mappings.drain_for(owner, &mut batch);
             if n == 0 {
                 break;
             }
-            for &(user_va, mdl) in &batch[..n] {
+            for &(user_va, mdl, resource_id) in &batch[..n] {
                 // SAFETY: PASSIVE_LEVEL in the creating process; pair from a
                 // prior MAP_BLOB on this device handle.
                 unsafe { crate::ddi::unmap_io_pages_from_user(user_va, mdl as *mut wdk_sys::MDL) };
+                // If the blob's allocation was destroyed while this view was
+                // live, its window range is parked; this may have been the last
+                // view of it.
+                crate::virtio::ctrl::release_window_if_unmapped(adapter, resource_id);
             }
         }
         // Reclaim any virtio blobs / contexts this device allocated but did not
