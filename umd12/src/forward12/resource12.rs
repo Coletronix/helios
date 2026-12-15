@@ -159,7 +159,7 @@
 
 use core::ffi::c_void;
 
-use helios_umd_common::hr::{Hresult, E_FAIL, E_INVALIDARG, E_NOTIMPL, S_OK};
+use helios_umd_common::hr::{Hresult, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, S_OK};
 use helios_umd_common::refusals::RefusalCounter;
 use helios_umd_common::slot::{Boxed, Slot};
 
@@ -3403,11 +3403,23 @@ unsafe extern "system" fn calc_private_opened_heap_and_resource_sizes(
 /// counter"*, taken deliberately, with the counter and this comment as the
 /// record. `GATES.md` §7.23 is where the settling experiment already lives.
 ///
-/// `E_NOTIMPL` and not `DXGI_ERROR_UNSUPPORTED`: the latter is this project's
-/// code for declining a DDI **negotiation** (`umd_common/src/hr.rs:51-56`), and
-/// this is a create that a future build will implement. Neither is
-/// `DXGI_ERROR_DRIVER_INTERNAL_ERROR`, which `DECISIONS.md` §7.5 reserves for a
-/// genuine driver fault.
+/// ⛔ **`E_OUTOFMEMORY`, because it is the only refusal the runtime survives.**
+/// This slot answered `E_NOTIMPL` until 2026-12-15, on the reasoning that it is a
+/// create a future build will implement. The Agility 1.618 runtime does not pass
+/// that through: `ID3D12Device::OpenSharedHandle` returned
+/// `DXGI_ERROR_DEVICE_REMOVED` and the device was removed (`887A0020`) — every
+/// app that opened a shared heap or texture, even one it had just created in
+/// the same process, lost its device. Measured by forcing this slot's return
+/// value under cdb (`C:\hb\probe\probe.cpp`, `PROBE=sharedres`):
+///
+/// | driver returns | app sees | device |
+/// |---|---|---|
+/// | `E_OUTOFMEMORY` | `E_OUTOFMEMORY` | **alive** |
+/// | `E_INVALIDARG`, `E_ACCESSDENIED`, `E_FAIL`, `E_NOTIMPL`, `DXGI_ERROR_UNSUPPORTED`, `DXGI_ERROR_INVALID_CALL` | `887A0005` | removed |
+///
+/// So the refusal is reported as an allocation failure: the one call fails and
+/// the app can fall back, instead of the whole device dying. It is still a
+/// refusal, counted as before.
 ///
 /// ⛔ **Neither slot is touched, and that is the same rule
 /// [`create_heap_and_resource`] follows**: a Create may null only a private
@@ -3431,7 +3443,9 @@ unsafe extern "system" fn open_heap_and_resource(
     _h_resource: ddi12::D3D12DDI_HRESOURCE,
 ) -> Hresult {
     note_refusal(&L4_REFUSALS.open_heap_and_resource_refused);
-    E_NOTIMPL
+    // Not E_NOTIMPL: see the table above -- anything but E_OUTOFMEMORY removes
+    // the device.
+    E_OUTOFMEMORY
 }
 
 // ---------------------------------------------------------------------------
