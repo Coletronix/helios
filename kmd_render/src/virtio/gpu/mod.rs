@@ -6178,6 +6178,19 @@ impl VirtioGpu {
         }
     }
 
+    /// Cheap superset test for `take_ready_windowed_blt` / `take_windowed_blt_mirror`:
+    /// false only when neither can return work. Lets the HPD worker skip the
+    /// scanout-lifecycle and venus mutexes on wakeups that carry no WindowedBlt
+    /// edge, so a long venus holder cannot delay the scanout refresh behind it.
+    pub fn windowed_blt_may_have_work(&self) -> bool {
+        !self.windowed_blt.ready.is_empty()
+            || self
+                .windowed_blt
+                .pending
+                .iter()
+                .any(|request| request.mirror_ready && !request.mirror_claimed)
+    }
+
     /// Worker-side selection. Both scheduler admission and the exact producer
     /// boundary are mandatory; a retired producer without residency admission
     /// remains inert in `pending`.

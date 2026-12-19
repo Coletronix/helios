@@ -1050,6 +1050,18 @@ unsafe fn dxgkddi_present_inner(
 /// only when both that admission and the producer stream boundary are ready.
 /// There is no timer or producer poll: every promotion/completion signals HPD.
 pub(crate) fn service_windowed_blt(passive: PassiveLevel, adapter: &AdapterContext) {
+    // Most HPD wakeups (scanout dirty, completions, config change) carry no
+    // WindowedBlt edge. Check under `virtio_lock` alone before taking the
+    // scanout-lifecycle and venus mutexes: otherwise every wakeup queues behind
+    // whichever thread holds venus (allocation, a fence wait), and the scanout
+    // refresh this worker does next waits with it, stalling the whole desktop.
+    // New work signals `hpd_event` after publishing, so a skip cannot strand it.
+    if !adapter
+        .with_virtio(|v| v.windowed_blt_may_have_work())
+        .unwrap_or(true)
+    {
+        return;
+    }
     adapter.with_scanout_lifecycle(passive, |lock| {
         let submit = lock.with_venus_client(|client| {
             let request = adapter
