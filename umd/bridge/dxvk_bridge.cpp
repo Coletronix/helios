@@ -1084,12 +1084,13 @@ bool HeliosDxvkDevice::rotate_resource_backings(
 
       // Drain-cost telemetry (measure-first, PSC WS2): same key and format as
       // the old whole-device drain so before/after numbers compare directly.
-      // One log line per 32 rotations.
+      // One sample per 32 rotations; worth_logging() decides which are written.
       {
         LARGE_INTEGER qpcT1;
         QueryPerformanceCounter(&qpcT1);
         static PeriodicStat s_drainStat(32u);
-        if (const auto sample = s_drainStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1))) {
+        const auto sample = s_drainStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1));
+        if (sample && s_drainStat.worth_logging(*sample, 1000u)) {
           char msg[128];
           std::snprintf(msg, sizeof(msg),
                         "rotate-perf: n=%u drain_avg_us=%llu drain_max_us=%llu",
@@ -1511,7 +1512,8 @@ std::int32_t HeliosDxvkDevice::present_frame_gate(std::uint32_t timeout_us,
     if (!completed)
       s_gateTimeouts.fetch_add(1, std::memory_order_relaxed);
     static PeriodicStat s_gateStat(128u);
-    if (const auto sample = s_gateStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1))) {
+    const auto sample = s_gateStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1));
+    if (sample && (!completed || s_gateStat.worth_logging(*sample, 4000u))) {
       // The existing keys keep their names, order and format so before/after
       // runs compare directly; `failed` and `noctx` are APPENDED. R826.
       char msg[220];

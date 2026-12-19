@@ -43,6 +43,20 @@ public:
   // and `(n & 127u) == 0`, and keeping the mask form keeps that cadence exact.
   explicit constexpr PeriodicStat(std::uint32_t period) : mask_(period - 1u) {}
 
+  // Which samples become log lines. Every sample used to, so a 60 Hz dwm wrote
+  // a rotate-perf line every half second for its whole lifetime (one boot's
+  // dwm reached 5.4 MB / 52k lines, and an open log is never age-pruned).
+  // Now: the first kWarmupLines samples, then one in kSteadyEvery, plus EVERY
+  // sample whose max reaches `spike_us` -- the spikes are the only lines
+  // anyone reads. `n` is cumulative, so gaps between printed lines show the
+  // skipped samples.
+  static constexpr std::uint32_t kWarmupLines = 64u;
+  static constexpr std::uint32_t kSteadyEvery = 64u;
+  bool worth_logging(const Sample& sample, std::uint64_t spike_us) {
+    const std::uint32_t k = lines_.fetch_add(1, std::memory_order_relaxed);
+    return k < kWarmupLines || (k % kSteadyEvery) == 0 || sample.max_us >= spike_us;
+  }
+
   // Record one measurement. Returns the sample to log when this call lands on
   // the period boundary, resetting the running max exactly as both sites did.
   std::optional<Sample> record(std::uint64_t us) {
@@ -67,6 +81,7 @@ private:
   std::atomic<std::uint64_t> total_us_{0};
   std::atomic<std::uint64_t> max_us_{0};
   std::atomic<std::uint32_t> count_{0};
+  std::atomic<std::uint32_t> lines_{0};
 };
 
 // Microseconds between two QueryPerformanceCounter reads. Both telemetry

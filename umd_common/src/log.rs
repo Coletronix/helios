@@ -136,8 +136,8 @@ pub fn umd_log_path() -> &'static std::path::Path {
 /// `umd12-<pid>.log` (and `umd12-<pid>-vkd3d.log`) behind, and nothing removed
 /// them: a week of normal desktop use left ~1,200 files and 180 MB. Only about
 /// one process in eight does the sweep, so the directory listing stays off
-/// most device creations. A file still open in a live process cannot be
-/// deleted (no FILE_SHARE_DELETE) and is simply skipped.
+/// most device creations. Only files untouched for a week qualify, so a live
+/// process's log is never a candidate.
 fn prune_old_logs(dir: &std::path::Path) {
     const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
     if std::process::id() % 8 != 0 {
@@ -150,12 +150,18 @@ fn prune_old_logs(dir: &std::path::Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log
+        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log, and the
+        // `.old` files roll_if_large leaves behind.
         let Some(rest) = name.strip_prefix("umd") else { continue };
         let rest = rest.strip_prefix("12").unwrap_or(rest);
         let Some(rest) = rest.strip_prefix('-') else { continue };
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || !matches!(&rest[digits..], ".log" | "-vkd3d.log") {
+        if digits == 0
+            || !matches!(
+                &rest[digits..],
+                ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old"
+            )
+        {
             continue;
         }
         let old = entry
@@ -195,6 +201,56 @@ pub fn log_line(message: &str) {
                 std::process::id(),
                 current_thread_id(),
                 message
+            );
+        }
+        roll_if_large(&mut slot);
+    }
+}
+
+/// Size cap for one live log file. Past it the file is renamed to
+/// `<name>.old` (replacing any previous one) and a fresh file is started.
+const ROLL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Lines written since the last size check. Checked every 256 lines so the
+/// cost is one `GetFileInformationByHandle` per 256 writes.
+static LINES_SINCE_CHECK: AtomicUsize = AtomicUsize::new(0);
+
+/// Keep a long-lived process's log bounded.
+///
+/// The age prune in [`prune_old_logs`] never reaches a file that is still
+/// being written, and every 1-in-N sampled line is still unbounded over a
+/// process lifetime: one boot's dwm wrote a 5.4 MB `umd-<pid>.log`. Rolling
+/// keeps the newest ~8-16 MB, which is the part anyone reads after a stall.
+///
+/// Runs under the writer mutex, so no other `log_line` races the reopen. The
+/// handle is dropped BEFORE the rename: the C++ bridges' `_fsopen` handles are
+/// per-line and short-lived, so a rename that loses that race just fails and
+/// is retried at the next check.
+fn roll_if_large(slot: &mut Option<std::fs::File>) {
+    if LINES_SINCE_CHECK.fetch_add(1, Ordering::Relaxed) % 256 != 255 {
+        return;
+    }
+    let Some(len) = slot.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()) else {
+        return;
+    };
+    if len < ROLL_BYTES {
+        return;
+    }
+    let path = umd_log_path();
+    let mut old = path.as_os_str().to_owned();
+    old.push(".old");
+    *slot = None;
+    let renamed = std::fs::rename(path, &old).is_ok();
+    *slot = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
+    if renamed {
+        if let Some(f) = slot.as_mut() {
+            let _ = writeln!(
+                f,
+                "[pid={} tid={}] log rolled at {} bytes; earlier lines (incl. the UMD module: header) are in {}",
+                std::process::id(),
+                current_thread_id(),
+                len,
+                std::path::Path::new(&old).display()
             );
         }
     }
