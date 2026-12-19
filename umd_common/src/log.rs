@@ -121,12 +121,53 @@ pub fn umd_log_path() -> &'static std::path::Path {
         let dir = std::path::Path::new(r"C:\ProgramData\Helios");
         // Best effort: ignore AlreadyExists / permission errors.
         let _ = std::fs::create_dir_all(dir);
+        prune_old_logs(dir);
         dir.join(format!(
             "{}-{}.log",
             BASENAME.get().copied().unwrap_or("umd"),
             std::process::id()
         ))
     })
+}
+
+/// Delete per-process UMD logs nobody has written to for a week.
+///
+/// Every process that opens a D3D11/D3D12 device leaves a `umd-<pid>.log`,
+/// `umd12-<pid>.log` (and `umd12-<pid>-vkd3d.log`) behind, and nothing removed
+/// them: a week of normal desktop use left ~1,200 files and 180 MB. Only about
+/// one process in eight does the sweep, so the directory listing stays off
+/// most device creations. A file still open in a live process cannot be
+/// deleted (no FILE_SHARE_DELETE) and is simply skipped.
+fn prune_old_logs(dir: &std::path::Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    if std::process::id() % 8 != 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log
+        let Some(rest) = name.strip_prefix("umd") else { continue };
+        let rest = rest.strip_prefix("12").unwrap_or(rest);
+        let Some(rest) = rest.strip_prefix('-') else { continue };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !matches!(&rest[digits..], ".log" | "-vkd3d.log") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > MAX_AGE);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// The unconditional log writer.
