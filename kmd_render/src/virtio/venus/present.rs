@@ -1406,11 +1406,16 @@ impl VenusClient {
             return Ok(());
         }
 
-        // Validate completion of every outer ring-1 fence before destroying any
-        // baked command object. On failure, retain the complete cache for Venus
-        // context teardown rather than partially freeing live objects.
+        // Validate completion of every outer ring-1 fence that touches this
+        // resource before destroying any baked command object. Waiting on
+        // unrelated cached blits holds both `scanout_mutex` and `venus_mutex`
+        // across up to 5 s per unrelated fence, stalling the HPD worker. On
+        // failure, retain the complete cache for Venus context teardown rather
+        // than partially freeing live objects.
         for blt in &self.present_blits {
-            if blt.last_wire_fence_id != 0 {
+            let touches =
+                blt.source_resource_id == resource_id || blt.destination_resource_id == resource_id;
+            if touches && blt.last_wire_fence_id != 0 {
                 match ctrl::wait_fence(
                     self.passive(),
                     adapter,
