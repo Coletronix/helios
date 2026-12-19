@@ -48,6 +48,7 @@
 #include "bridge_common.h"
 #include "bridge_guard.h"
 #include "bridge_icd_anchor.h"
+#include "bridge_util.h"
 
 #include <atomic>
 #include <cstdio>
@@ -227,10 +228,7 @@ static const char* umd_log_file() {
   struct LogPath { char buf[MAX_PATH]; };
   static const LogPath path = [] {
     LogPath p{};
-    CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
-    _snprintf_s(p.buf, sizeof(p.buf), _TRUNCATE,
-                "C:\\ProgramData\\Helios\\umd12-%lu.log",
-                (unsigned long)GetCurrentProcessId());
+    helios_bridge::helios_log_path(p.buf, sizeof(p.buf), "umd12", ".log");
     return p;
   }();
   return path.buf;
@@ -720,10 +718,7 @@ std::unique_ptr<HeliosVkd3dDevice> helios_vkd3d_bridge_create_device(
     if (existing && existing[0]) {
       _snprintf_s(chosen, sizeof(chosen), _TRUNCATE, "%s", existing);
     } else {
-      CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
-      _snprintf_s(chosen, sizeof(chosen), _TRUNCATE,
-                  "C:\\ProgramData\\Helios\\umd12-%lu-vkd3d.log",
-                  (unsigned long)GetCurrentProcessId());
+      helios_bridge::helios_log_path(chosen, sizeof(chosen), "umd12", "-vkd3d.log");
       _putenv_s("VKD3D_LOG_FILE", chosen);
     }
 

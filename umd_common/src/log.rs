@@ -122,12 +122,51 @@ pub fn umd_log_path() -> &'static std::path::Path {
         // Best effort: ignore AlreadyExists / permission errors.
         let _ = std::fs::create_dir_all(dir);
         prune_old_logs(dir);
-        dir.join(format!(
-            "{}-{}.log",
-            BASENAME.get().copied().unwrap_or("umd"),
-            std::process::id()
-        ))
+        let base = BASENAME.get().copied().unwrap_or("umd");
+        let pid = std::process::id();
+        let primary = dir.join(format!("{base}-{pid}.log"));
+        // PIDs are reused, and a stale file left by another account (an elevated
+        // tool, say) is read-only to everyone else: dwm then logged nothing at all.
+        // ⚠ `helios_log_path` in umd_common/bridge/bridge_util.h makes the SAME
+        // choice with the same names, so the C++ bridge lines land in this file.
+        match std::fs::OpenOptions::new().create(true).append(true).open(&primary) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                dir.join(format!("{base}-{pid}-{:016x}.log", process_start_filetime()))
+            }
+            _ => primary,
+        }
     })
+}
+
+/// This process's creation time as a raw FILETIME (100 ns since 1601), the
+/// disambiguator in a fallback log name. Stable for the process's lifetime.
+fn process_start_filetime() -> u64 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    // SAFETY: the pseudo-handle is always valid; all four out-pointers are live locals.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+    (u64::from(c.high) << 32) | u64::from(c.low)
 }
 
 /// Delete per-process UMD logs nobody has written to for a week.
@@ -150,17 +189,24 @@ fn prune_old_logs(dir: &std::path::Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log, and the
-        // `.old` files roll_if_large leaves behind.
+        // umd-<pid>[-<start>].log, umd12-<pid>[-<start>].log,
+        // umd12-<pid>[-<start>]-vkd3d.log, and the `.old` files roll_if_large
+        // leaves behind.
         let Some(rest) = name.strip_prefix("umd") else { continue };
         let rest = rest.strip_prefix("12").unwrap_or(rest);
         let Some(rest) = rest.strip_prefix('-') else { continue };
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        // Optional `-<16 hex digits>`: the fallback name umd_log_path uses when a
+        // stale same-pid file is not writable.
+        let mut tail = &rest[digits..];
+        if tail.len() > 17
+            && tail.starts_with('-')
+            && tail.as_bytes()[1..17].iter().all(u8::is_ascii_hexdigit)
+        {
+            tail = &tail[17..];
+        }
         if digits == 0
-            || !matches!(
-                &rest[digits..],
-                ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old"
-            )
+            || !matches!(tail, ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old")
         {
             continue;
         }

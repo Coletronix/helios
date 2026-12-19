@@ -204,11 +204,8 @@ namespace helios_bridge {
   // itself on this point.
   const char* umd_log_file() {
     static const std::string path = [] {
-      CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
       char buf[MAX_PATH] = {};
-      _snprintf_s(buf, sizeof(buf), _TRUNCATE,
-                  "C:\\ProgramData\\Helios\\umd-%lu.log",
-                  (unsigned long)GetCurrentProcessId());
+      helios_log_path(buf, sizeof(buf), "umd", ".log");
       return std::string(buf);
     }();
     return path.c_str();

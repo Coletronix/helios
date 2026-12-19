@@ -14,7 +14,9 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 
 namespace helios_bridge {
@@ -83,6 +85,32 @@ private:
   std::atomic<std::uint32_t> count_{0};
   std::atomic<std::uint32_t> lines_{0};
 };
+
+// Per-process log path: C:\ProgramData\Helios\<base>-<pid><suffix>, unless that file
+// exists and this process cannot append to it. PIDs are reused, and a stale file
+// created by another account (an elevated tool, say) is read-only to everyone else
+// -- dwm then logged nothing at all. The fallback adds the process start time,
+// <base>-<pid>-<16 hex digits><suffix>. ⚠ umd_common/src/log.rs (`umd_log_path`)
+// makes the SAME choice with the same names: the Rust and C++ halves of one driver
+// must write to one file. No allocation (callers may run inside a bad_alloc arm).
+inline void helios_log_path(char* out, std::size_t out_size, const char* base, const char* suffix) {
+  CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+  _snprintf_s(out, out_size, _TRUNCATE, "C:\\ProgramData\\Helios\\%s-%lu%s", base, pid, suffix);
+  HANDLE h = CreateFileA(out, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h != INVALID_HANDLE_VALUE) {
+    CloseHandle(h);
+    return;
+  }
+  if (GetLastError() != ERROR_ACCESS_DENIED)
+    return;
+  FILETIME created{}, exited{}, kernel{}, user{};
+  GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+  const unsigned long long start =
+      (static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+  _snprintf_s(out, out_size, _TRUNCATE, "C:\\ProgramData\\Helios\\%s-%lu-%016llx%s", base, pid, start, suffix);
+}
 
 // Microseconds between two QueryPerformanceCounter reads. Both telemetry
 // sites spelled this division out.
