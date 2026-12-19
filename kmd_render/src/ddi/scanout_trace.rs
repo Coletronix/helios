@@ -963,7 +963,20 @@ pub(crate) fn dump(adapter: &crate::adapter::AdapterContext) {
 }
 
 /// Throttled [`dump`] for the HPD worker loop. PASSIVE_LEVEL only.
+///
+/// Gated behind `DiagLevel >= 1`: a full dump executes 279 synchronous
+/// `RtlWriteRegistryValue` calls (61 scalars + 64 ring slots + 144 histogram
+/// entries + 10 read-ledger counters) on the single display worker thread, and
+/// `DUMP_EVERY = 128` fires roughly once per second at 60 Hz desktop activity.
+/// Any Windows SYSTEM-hive flush (`CmpRegistryLock` contention) during those
+/// 279 writes stalls the HPD worker and freezes desktop flip retirement.
+/// Production health counters remain mirrored every 600 refreshes by
+/// `AdapterContext::pacing_snapshot`; `DiagLevel >= 1` restores full periodic
+/// dumps, and atomic accumulation stays live regardless.
 pub(crate) fn dump_periodic(adapter: &crate::adapter::AdapterContext) {
+    if crate::diag::level() == 0 {
+        return;
+    }
     let n = DUMP_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if n == 1 || n % DUMP_EVERY == 0 {
         dump(adapter);

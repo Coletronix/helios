@@ -239,9 +239,11 @@ pub unsafe extern "C" fn hpd_thread_routine(context: *mut c_void) {
 
         // Publish the unsampled scanout-bind trace. This is the ONE PASSIVE
         // site that mirrors it; accumulation happens at DIRQL/DISPATCH with
-        // atomics only. Throttled inside `dump_periodic` — a dump is ~120
-        // registry writes, so it must never run per frame. Placed after the
-        // deferred programming so a dump reflects the bind that just ran.
+        // atomics only. Gated on `DiagLevel >= 1` and throttled inside
+        // `dump_periodic` — a full dump is 279 synchronous registry writes, so
+        // it must not stall the single display worker on default boots. Placed
+        // after the deferred programming so a dump reflects the bind that just
+        // ran.
         crate::ddi::scanout_trace::dump_periodic(adapter);
 
         // T6/R901 deleted the `ScanoutDiag` forced-rebind experiment that used
