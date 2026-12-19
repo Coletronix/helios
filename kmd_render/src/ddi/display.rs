@@ -39,6 +39,12 @@ static PRESENT_TRACE_TICK: AtomicU32 = AtomicU32::new(0);
 /// render thread. Non-success statuses remain immediate; successful results
 /// need only the same first/every-600th live refresh as the identity block.
 static PRESENT_RESULT_TRACE_TICK: AtomicU32 = AtomicU32::new(0);
+/// Drives the success-result mirror for `VpDSt` in
+/// `process_deferred_vidpn_source_address`. Non-success statuses remain
+/// immediate; successful deferred flips sample at the same first/every-600th
+/// cadence as `PBRet` so steady-state 60 Hz flips do not write the SYSTEM hive
+/// on every frame from the single HPD worker.
+static DEFERRED_VIDPN_STATUS_TICK: AtomicU32 = AtomicU32::new(0);
 pub static PRESENT_LAST_SRC_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static PRESENT_LAST_DST_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static PRESENT_LAST_DMA_SIZE: AtomicU32 = AtomicU32::new(0);
@@ -1755,6 +1761,14 @@ pub(crate) fn process_deferred_vidpn_source_address(
     passive: PassiveLevel,
     adapter: &AdapterContext,
 ) {
+    // Most HPD wakeups (flush completion, scanout refresh, WindowedBlt) carry
+    // no deferred SetVidPnSourceAddress. Check lock-free before acquiring
+    // `scanout_mutex` so a concurrent DestroyAllocation or Present cannot stall
+    // unrelated HPD work. Every non-zero writer signals `hpd_event` after
+    // publishing `pending_vidpn_allocation`, so skipping here cannot strand it.
+    if adapter.pending_vidpn_allocation.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let status = adapter.with_scanout_lifecycle(passive, |lock| {
         let raw = adapter.pending_vidpn_allocation.swap(0, Ordering::AcqRel);
         if raw == 0 {
@@ -1763,7 +1777,9 @@ pub(crate) fn process_deferred_vidpn_source_address(
         Some(unsafe { apply_deferred_vidpn_source_address_locked(adapter, lock, raw as HANDLE) })
     });
     if let Some(status) = status {
-        crate::diag::record_named_bytes(b"VpDSt", status as u32);
+        if status != STATUS_SUCCESS || crate::diag::sample_tick(&DEFERRED_VIDPN_STATUS_TICK) {
+            crate::diag::record_named_bytes(b"VpDSt", status as u32);
+        }
     }
 }
 
@@ -2348,7 +2364,8 @@ unsafe fn program_vidpn_source_inner(
     let source_address_n = VIDPN_SOURCE_ADDRESS_COUNT
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
-    let trace_tick = source_address_n == 1 || source_address_n % 600 == 0;
+    let trace_tick =
+        crate::diag::level() >= 1 || source_address_n == 1 || source_address_n % 600 == 0;
     if trace_tick {
         crate::diag::record_named_bytes(b"VpSA", source_address_n);
     }
@@ -2430,7 +2447,11 @@ unsafe fn program_vidpn_source_inner(
     if already_bound {
         trace.flags |= flags::ALREADY_BOUND;
     }
-    if !already_bound || trace_tick {
+    // Sampled on `trace_tick` rather than `!already_bound`: a rotating 3-buffer
+    // direct-scanout swapchain has `!already_bound == true` on every 60 Hz flip,
+    // which otherwise issued 7 synchronous SYSTEM-hive registry writes per
+    // frame while holding `scanout_mutex`.
+    if trace_tick {
         crate::diag::record_named_bytes(b"ScRid", target.resource_id());
         crate::diag::record_named_bytes(b"ScPch", target.pitch());
         crate::diag::record_named_bytes(b"ScOff", target.plane_offset());
@@ -2720,8 +2741,11 @@ unsafe fn program_vidpn_source_inner(
         if adopted {
             // Registry diagnostics are PASSIVE-only. The notify closure above
             // runs at DISPATCH_LEVEL and must remain atomics/event/transport
-            // state only.
-            crate::diag::record_named_bytes(b"ScPub", target.resource_id());
+            // state only. Sampled on `trace_tick` to avoid a per-flip registry
+            // write under `scanout_mutex`.
+            if trace_tick {
+                crate::diag::record_named_bytes(b"ScPub", target.resource_id());
+            }
         } else {
             crate::ddi::scanout_trace::note_fast_bind_late();
             // The host accepted this direct SET, but a newer wire sequence has
@@ -2755,7 +2779,7 @@ unsafe fn program_vidpn_source_inner(
             still_bound
         });
     }
-    if !already_bound || trace_tick {
+    if trace_tick {
         crate::diag::record_named_bytes(b"ScSet", 1);
     }
 
@@ -2770,7 +2794,7 @@ unsafe fn program_vidpn_source_inner(
         // candidate; the matching Render marker and used-ring retirement are
         // the sole producers of the dirty edge. This prevents the host from
         // sampling an OPTIMAL primary before DWM's Venus work completes.
-        if !already_bound {
+        if trace_tick {
             crate::diag::record_named_bytes(b"ScCpy", 2);
             crate::diag::record_named_bytes(b"ScFlu", 3);
         }
@@ -2895,7 +2919,7 @@ unsafe fn program_vidpn_source_inner(
         )
     } {
         Ok(fence) => {
-            if !already_bound {
+            if trace_tick {
                 crate::diag::record_named_bytes(b"ScCpy", 1);
                 crate::diag::record_named_bytes(b"ScFnc", fence as u32);
                 crate::diag::record_named_bytes(b"ScFlu", 2); // async completion path
