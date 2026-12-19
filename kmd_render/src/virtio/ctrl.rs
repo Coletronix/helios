@@ -379,56 +379,90 @@ fn ctrl_roundtrip(
         // checking accepts. A future retry arm that forgets to hand the buffer back
         // is then a *compile* error, where the take-then-expect this replaces was a
         // `KeBugCheck` inside a DDI on the next iteration.
-        let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
-        let token: SyncTicket = loop {
-            let res = with_virtio_drain(adapter, move |v| {
-                let queued = v.enqueue_sync(
-                    meta,
-                    in0_len,
-                    in1_len,
-                    resp_len,
-                    block.as_ptr(),
-                    bind.map(|bind| (bind.resource_id, bind.request)),
-                    |resource_id| adapter.mint_scanout_bind_seq(resource_id),
-                );
-                // The sequence is minted by `enqueue_sync` after its descriptor
-                // was accepted and before it is published to the device.  Keep
-                // the caller's value in lockstep with the in-flight lifecycle
-                // tag, so a late response after waiter abandonment can still
-                // update the host-selection ledger.
-                match queued {
-                    Ok((ticket, seq)) => {
-                        if let (Some(bind), Some(seq)) = (bind, seq) {
-                            bind.seq_out.set(seq);
-                            if let Some(timeline) = bind.timeline {
-                                crate::ddi::scanout_timeline::note(
-                                    crate::ddi::scanout_timeline::kind::SYNC_SET_PUBLISH,
-                                    timeline.flags | crate::ddi::scanout_timeline::flag::SUCCESS,
-                                    timeline.present_epoch,
-                                    timeline.carried_watermark,
-                                    seq,
-                                    bind.resource_id,
-                                    0,
-                                );
+        let token: SyncTicket = {
+            let space_wake = adapter.knobs().submit_space_wake;
+            let mut space_waiter: Option<crate::adapter::ControlSpaceWaiter<'_>> = None;
+            let mut retry_qpc = 0;
+            let mut retry_started: Option<u64> = None;
+            let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
+            loop {
+                let waiter_ref = &space_waiter;
+                let res = with_virtio_drain(adapter, move |v| {
+                    let queued = v.enqueue_sync(
+                        meta,
+                        in0_len,
+                        in1_len,
+                        resp_len,
+                        block.as_ptr(),
+                        bind.map(|bind| (bind.resource_id, bind.request)),
+                        |resource_id| adapter.mint_scanout_bind_seq(resource_id),
+                    );
+                    // The sequence is minted by `enqueue_sync` after its descriptor
+                    // was accepted and before it is published to the device.  Keep
+                    // the caller's value in lockstep with the in-flight lifecycle
+                    // tag, so a late response after waiter abandonment can still
+                    // update the host-selection ledger.
+                    match queued {
+                        Ok((ticket, seq)) => {
+                            if let (Some(bind), Some(seq)) = (bind, seq) {
+                                bind.seq_out.set(seq);
+                                if let Some(timeline) = bind.timeline {
+                                    crate::ddi::scanout_timeline::note(
+                                        crate::ddi::scanout_timeline::kind::SYNC_SET_PUBLISH,
+                                        timeline.flags
+                                            | crate::ddi::scanout_timeline::flag::SUCCESS,
+                                        timeline.present_epoch,
+                                        timeline.carried_watermark,
+                                        seq,
+                                        bind.resource_id,
+                                        0,
+                                    );
+                                }
                             }
+                            Ok(ticket)
                         }
-                        Ok(ticket)
+                        Err((m_back, VirtioError::QueueFull)) => {
+                            if let Some(waiter) = waiter_ref {
+                                waiter.reset_after_full(v);
+                            }
+                            Err((m_back, VirtioError::QueueFull))
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                }
-            });
-            match res {
-                Err(_) => return Err(VirtioError::DeviceError), // transport gone
-                Ok(Ok(ticket)) => break ticket,
-                Ok(Err((m_back, VirtioError::QueueFull))) => {
-                    meta = m_back;
-                    if budget.charge_slice() {
-                        return Err(VirtioError::QueueFull);
+                });
+                match res {
+                    Err(_) => return Err(VirtioError::DeviceError), // transport gone
+                    Ok(Ok(ticket)) => break ticket,
+                    Ok(Err((m_back, VirtioError::QueueFull))) => {
+                        meta = m_back;
+                        let retries_exhausted = budget.charge_slice();
+                        let elapsed = if space_wake {
+                            // SAFETY: nonpageable monotonic query with valid required
+                            // QPC output storage.
+                            let now = unsafe { KeQueryInterruptTimePrecise(&mut retry_qpc) };
+                            let started = *retry_started.get_or_insert(now);
+                            now.saturating_sub(started)
+                        } else {
+                            u64::MAX
+                        };
+                        if retries_exhausted && elapsed >= ENQUEUE_RETRY_MAX_MS * 10_000 {
+                            return Err(VirtioError::QueueFull);
+                        }
+                        if space_wake && space_waiter.is_none() {
+                            space_waiter = Some(adapter.control_space_waiter());
+                            // Registration may race reclamation: retry under the lock
+                            // before the first wait, so that wake cannot be lost.
+                            continue;
+                        }
+                        reap_parked(passive, adapter);
+                        if let Some(waiter) = &space_waiter {
+                            waiter.wait(passive)?;
+                        } else {
+                            sleep_ms(passive, RETRY_SLICE_MS);
+                        }
                     }
-                    reap_parked(passive, adapter);
-                    sleep_ms(passive, RETRY_SLICE_MS);
+                    Ok(Err((_m, e))) => return Err(e), // dropped here at PASSIVE
                 }
-                Ok(Err((_m, e))) => return Err(e), // dropped here at PASSIVE
             }
         };
 
