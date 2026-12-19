@@ -132,28 +132,69 @@ void* find_venus_icd_module() {
   if (snapshot == INVALID_HANDLE_VALUE) {
     return nullptr;
   }
+  // Every loaded module that exports the probe. Usually one; two while a
+  // driver update has both the old and the new runtime registered: the Vulkan
+  // loader loads both, DXVK's device lands on one of them, and taking the
+  // first in load order read the context id from the other one, which returns
+  // 0 — the device was then thrown away and recreated a few times a second
+  // until Windows restarted (a freshly reinstalled Looking Glass display host
+  // never came up).
+  constexpr int kMaxCandidates = 4;
+  HMODULE candidates[kMaxCandidates] = {};
+  char paths[kMaxCandidates][MAX_PATH] = {};
+  int n = 0;
   MODULEENTRY32 module = {};
   module.dwSize = sizeof(module);
   if (Module32First(snapshot, &module)) {
     do {
-      if (GetProcAddress(module.hModule, kVenusIcdProbeExport)) {
-        // Hold one reference for the process-wide export table. Looking up
-        // each export independently can mix two ICD versions and call a
-        // function with a foreign VkDeviceMemory/VkInstance handle.
-        HMODULE held = nullptr;
-        if (GetModuleHandleExA(0, module.szExePath, &held)) {
-          char msg[512];
-          std::snprintf(msg, sizeof(msg),
-            "selected coherent loaded ICD module -> %s", module.szExePath);
-          umd_log(msg);
-          CloseHandle(snapshot);
-          return held;
-        }
+      if (n < kMaxCandidates && GetProcAddress(module.hModule, kVenusIcdProbeExport)) {
+        candidates[n] = module.hModule;
+        std::snprintf(paths[n], sizeof(paths[n]), "%s", module.szExePath);
+        n++;
       }
     } while (Module32Next(snapshot, &module));
   }
   CloseHandle(snapshot);
-  return nullptr;
+  if (n == 0) {
+    return nullptr;
+  }
+
+  // With several, take the one that created the renderer on this thread: the
+  // instance-scoped export returns this thread's context id only in the module
+  // whose instance made it (and is safe to call in any of them; it reads a
+  // thread-local). Callers resolve right after creating their device on the
+  // same thread. Fall back to load order when none claims it.
+  int pick = 0;
+  if (n > 1) {
+    using CtxFn = unsigned int(__cdecl*)(void*);
+    for (int i = 0; i < n; i++) {
+      auto fn = reinterpret_cast<CtxFn>(reinterpret_cast<void*>(
+          GetProcAddress(candidates[i], "helios_venus_instance_ctx_id")));
+      if (fn && plausible_venus_context_id(fn(nullptr))) {
+        pick = i;
+        break;
+      }
+    }
+    char msg[160];
+    std::snprintf(msg, sizeof(msg),
+                  "%d venus ICD modules loaded (driver update pending?); "
+                  "using #%d, the one that created this thread's renderer",
+                  n, pick);
+    umd_log(msg);
+  }
+
+  // Hold one reference for the process-wide export table. Looking up each
+  // export independently can mix two ICD versions and call a function with a
+  // foreign VkDeviceMemory/VkInstance handle.
+  HMODULE held = nullptr;
+  if (!GetModuleHandleExA(0, paths[pick], &held)) {
+    return nullptr;
+  }
+  char msg[512];
+  std::snprintf(msg, sizeof(msg),
+    "selected coherent loaded ICD module -> %s", paths[pick]);
+  umd_log(msg);
+  return held;
 }
 
 unsigned int read_venus_ctx_id(void* module) {
