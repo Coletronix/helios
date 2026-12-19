@@ -126,3 +126,81 @@ helios_unlock_system_buffer(PMDL Mdl)
     MmUnlockPages(Mdl);
     IoFreeMdl(Mdl);
 }
+
+/*
+ * Forced teardown of a user mapping (adapter stop, driver update).
+ *
+ * Dxgkrnl destroys every process's device when the adapter stops, and
+ * DestroyDevice must unmap the process's MAP_BLOB views. The process keeps
+ * running, though, and its Vulkan driver, UMD and app still hold pointers into
+ * those views until they notice the device is gone. Unmapping frees the
+ * address range, and Windows hands it to the next allocation: explorer.exe put
+ * an icon DLL (mapped read-only as data) there and then crashed when Venus
+ * wrote a feedback slot; a writable allocation would have been corrupted
+ * silently. So right after the unmap, reserve the same range again as
+ * ordinary private memory of that process: stale writes land in zeroed pages
+ * the process owns (freed with the process like any VirtualAlloc), and the
+ * range cannot be handed to anything else.
+ *
+ * Commit is tried first so the UMD and app writes keep working; if the commit
+ * charge is refused, the range is only reserved (a touch then faults, and the
+ * Venus driver's fault handler commits what it needs).
+ *
+ * MDL layout (x64 WDK ABI): ByteCount is the ULONG at offset 0x28.
+ */
+typedef long NTSTATUS;
+typedef void *HANDLE;
+typedef unsigned long long SIZE_T;
+typedef unsigned long long ULONG_PTR;
+
+void MmUnmapLockedPages(PVOID BaseAddress, PMDL MemoryDescriptorList);
+NTSTATUS ZwAllocateVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress,
+                                 ULONG_PTR ZeroBits, SIZE_T *RegionSize,
+                                 ULONG AllocationType, ULONG Protect);
+PVOID IoGetCurrentProcess(void);
+PVOID PsGetThreadProcess(PVOID Thread);
+unsigned __int64 __readgsqword(unsigned long Offset);
+#pragma intrinsic(__readgsqword)
+
+/* Whether this thread runs attached to another process's address space (a
+ * system thread tearing down that process's device) rather than in its own. */
+int
+helios_thread_is_attached(void)
+{
+    PVOID thread = (PVOID)__readgsqword(0x188); /* KPCR.Prcb.CurrentThread */
+    return PsGetThreadProcess(thread) != IoGetCurrentProcess();
+}
+
+/* Unmap a user view and free its MDL; with `backfill`, reserve the range
+ * again as private memory. Returns 2 when committed, 1 when only reserved,
+ * 0 when not backfilled. PASSIVE_LEVEL, in the mapping's process. */
+int
+helios_unmap_user_view(PVOID UserVa, PMDL Mdl, int Backfill)
+{
+    ULONG_PTR va = (ULONG_PTR)UserVa;
+    ULONG count = *(ULONG *)((char *)Mdl + 0x28);
+    ULONG_PTR base = va & ~(ULONG_PTR)0xFFF;
+    ULONG_PTR end = (va + count + 0xFFF) & ~(ULONG_PTR)0xFFF;
+    int done = 0;
+
+    MmUnmapLockedPages(UserVa, Mdl);
+    IoFreeMdl(Mdl);
+
+    if (Backfill && count && va < 0x00007FFFFFFF0000ULL) {
+        PVOID p = (PVOID)base;
+        SIZE_T len = end - base;
+        /* MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE */
+        if (ZwAllocateVirtualMemory((HANDLE)-1, &p, 0, &len, 0x3000, 0x04) >= 0 &&
+            p == (PVOID)base) {
+            done = 2;
+        } else {
+            p = (PVOID)base;
+            len = end - base;
+            /* MEM_RESERVE, PAGE_NOACCESS */
+            if (ZwAllocateVirtualMemory((HANDLE)-1, &p, 0, &len, 0x2000, 0x01) >= 0 &&
+                p == (PVOID)base)
+                done = 1;
+        }
+    }
+    return done;
+}

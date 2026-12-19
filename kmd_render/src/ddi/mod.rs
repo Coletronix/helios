@@ -36,7 +36,7 @@ pub use base::{
     dxgkddi_control_etw_logging, dxgkddi_notify_acpi_event, dxgkddi_query_interface,
     dxgkddi_reset_device, dxgkddi_unload,
 };
-pub use blob_map::unmap_io_pages_from_user;
+pub use blob_map::{thread_is_attached, unmap_io_pages_from_user, unmap_io_pages_from_user_backfill};
 pub(crate) use build_paging_buffer::PagingPteShadow;
 pub use build_paging_buffer::{
     diag_dump_gpummu_atomics, dxgkddi_build_paging_buffer, dxgkddi_get_root_page_table_size,

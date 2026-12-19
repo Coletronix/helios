@@ -340,6 +340,11 @@ pub unsafe extern "C" fn dxgkddi_destroy_device(h_device: *mut c_void) -> NTSTAT
         // comparisons, and MAX_MAPPINGS is 8192 because a DOOM level load really
         // does hold thousands.
         let mut batch = [(0u64, 0usize, 0u32); MAPPING_DRAIN_BATCH];
+        // A device torn down from outside its process (dxgkrnl on adapter stop
+        // or driver update) leaves the process running with pointers into these
+        // views: keep their ranges reserved so nothing else is mapped there.
+        let forced = adapter.with_virtio(|_| ()).is_err() || crate::ddi::thread_is_attached();
+        let mut backfilled = 0u32;
         loop {
             let n = adapter.mappings.drain_for(owner, &mut batch);
             if n == 0 {
@@ -348,7 +353,18 @@ pub unsafe extern "C" fn dxgkddi_destroy_device(h_device: *mut c_void) -> NTSTAT
             for &(user_va, mdl, resource_id) in &batch[..n] {
                 // SAFETY: PASSIVE_LEVEL in the creating process; pair from a
                 // prior MAP_BLOB on this device handle.
-                unsafe { crate::ddi::unmap_io_pages_from_user(user_va, mdl as *mut wdk_sys::MDL) };
+                if forced {
+                    // SAFETY: as above.
+                    if unsafe {
+                        crate::ddi::unmap_io_pages_from_user_backfill(user_va, mdl as *mut wdk_sys::MDL)
+                    } != 0
+                    {
+                        backfilled += 1;
+                    }
+                } else {
+                    // SAFETY: as above.
+                    unsafe { crate::ddi::unmap_io_pages_from_user(user_va, mdl as *mut wdk_sys::MDL) };
+                }
                 // If the blob's allocation was destroyed while this view was
                 // live, its window range is parked; this may have been the last
                 // view of it.
@@ -363,6 +379,10 @@ pub unsafe extern "C" fn dxgkddi_destroy_device(h_device: *mut c_void) -> NTSTAT
         // the transport is already gone (StopDevice), there is nothing to reclaim.
         // DIAG: 0x0E00_0001 = DestroyDevice entry (unconditional). Low 16 bits of
         // the owning handle so we can correlate with ALLOC_BLOB's owner.
+        if forced {
+            crate::kmsg(c"Helios: DestroyDevice from outside the process; stale views backfilled\n");
+            crate::diag::record(0x0E02_0000 | (backfilled & 0xFFFF));
+        }
         crate::diag::record(0x0E00_0001);
         crate::diag::record(0x0E01_0000 | ((owner as u32) & 0xFFFF));
         // Mirror the GpuMmu page-table-DDI tracers into the PASSIVE ring so the

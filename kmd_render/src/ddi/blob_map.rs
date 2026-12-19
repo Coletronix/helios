@@ -30,6 +30,13 @@ extern "C" {
         cache_type: i32,
         priority: u32,
     ) -> PVOID;
+    /// `src/seh_shim.c`: true when this thread runs attached to another
+    /// process (dxgkrnl tearing a process's device down from a system thread).
+    fn helios_thread_is_attached() -> i32;
+    /// `src/seh_shim.c`: unmap + free the MDL; with `backfill`, reserve the same
+    /// range again as private memory of the process (2 = committed, 1 =
+    /// reserved only, 0 = not backfilled).
+    fn helios_unmap_user_view(user_va: PVOID, mdl: PMDL, backfill: i32) -> i32;
 }
 
 /// log2(page size). The host-visible window is mapped page-granular.
@@ -186,4 +193,22 @@ pub unsafe fn map_nonpaged_page_to_user_readonly(va: *mut u8, size: u64) -> Opti
 pub unsafe fn unmap_io_pages_from_user(user_va: u64, mdl: PMDL) {
     MmUnmapLockedPages(user_va as PVOID, mdl);
     IoFreeMdl(mdl);
+}
+
+/// Whether this thread is attached to another process's address space.
+pub fn thread_is_attached() -> bool {
+    // SAFETY: reads the current thread and process; no preconditions.
+    unsafe { helios_thread_is_attached() != 0 }
+}
+
+/// [`unmap_io_pages_from_user`] for a device the process did not destroy itself
+/// (adapter stop): the process still holds pointers into the view, so the range
+/// is reserved again as its own private memory instead of being left free for
+/// the next allocation to land in (see `helios_unmap_user_view`). Returns 2 when
+/// the backfill is committed, 1 when only reserved, 0 when it failed.
+///
+/// # Safety
+/// Same as [`unmap_io_pages_from_user`].
+pub unsafe fn unmap_io_pages_from_user_backfill(user_va: u64, mdl: PMDL) -> i32 {
+    helios_unmap_user_view(user_va as PVOID, mdl, 1)
 }
