@@ -49,6 +49,9 @@ pub(crate) unsafe fn log_shader_code(kind: &str, code: *const u32, len: usize) {
     let d2 = *code.add(2);
     let d3 = *code.add(3);
     let is_dxbc = d0 == u32::from_le_bytes(*b"DXBC");
+    if SHADER_CREATE_LOG_COUNT.first_n(256).is_none() {
+        return;
+    }
     log_error!(
         "DDI {kind}: shader len={} dxbc={} tokens={:08x} {:08x} {:08x} {:08x}",
         len,
@@ -493,6 +496,9 @@ pub(crate) unsafe fn log_tess_sig_summary(name: &str, sig_words: &[u32]) {
     let Some(block) = SigBlock::tess(sig_words) else {
         return;
     };
+    if SHADER_CREATE_LOG_COUNT.first_n(256).is_none() {
+        return;
+    }
     let n_in = block.n_in();
     let n_out = block.n_out();
     let n_patch = block.n_patch().unwrap_or(0);
@@ -541,7 +547,7 @@ pub(crate) unsafe fn create_shader_11_1_common(
     let bytes = core::slice::from_raw_parts(code as *const u8, len);
     let dxvk = &dev.dxvk;
     let sig_words = flatten_stage_io_signatures(sig);
-    {
+    if SHADER_CREATE_LOG_COUNT.first_n(256).is_some() {
         // Evidence line for the Input-08733 investigation: dump each input
         // entry's (register, mask, component type) — comptype 0 (UNKNOWN)
         // falls back to float32 in the bridge, which is UB against SINT

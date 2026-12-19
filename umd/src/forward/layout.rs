@@ -376,13 +376,15 @@ pub(crate) unsafe fn bind_input_layout(h: Hdevice) {
                 Ok(()) => match il {
                     Some(l) => {
                         let raw = l.into_raw() as usize;
-                        log_error!(
+                        if LAYOUT_CREATE_LOG_COUNT.first_n(256).is_some() {
+                            log_error!(
                             "DDI CreateInputLayout ok: layout=0x{:x} vs=0x{:x} elems={} raw=0x{:x}",
                             lp,
                             vp,
                             descs.len(),
                             raw
                         );
+                        }
                         // Insert-race arm: under FREETHREADED caps two threads
                         // can miss and create concurrently. The loser releases
                         // its layout and binds the winner's — never leak, never
@@ -605,10 +607,12 @@ pub(crate) unsafe fn create_vs_input_variant(
         words.as_ptr(),
         words.len(),
     );
-    log_error!(
-        "VS input-class variant: vs=0x{vp:x} classes={:?} -> raw=0x{raw:x}",
-        classes.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>()
-    );
+    if raw == 0 || LAYOUT_CREATE_LOG_COUNT.first_n(256).is_some() {
+        log_error!(
+            "VS input-class variant: vs=0x{vp:x} classes={:?} -> raw=0x{raw:x}",
+            classes.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>()
+        );
+    }
     raw
 }
 

@@ -138,6 +138,12 @@ pub(super) static COPY_REGION_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static MAP_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static SHADER_BIND_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static SHADER_SET_LOG_COUNT: LogThrottle = LogThrottle::new();
+/// Per-object creation evidence (shader code header, signature dumps, input
+/// layouts, VS variants). These were unconditional `log_error!`s: a game
+/// streaming shaders wrote several lines per object for the life of the
+/// process, which is exactly the per-op traffic `log_error!` forbids.
+pub(super) static SHADER_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
+pub(super) static LAYOUT_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static SRV_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static SRV_BIND_LOG_COUNT: LogThrottle = LogThrottle::new();
 pub(super) static DRAW_LOG_COUNT: LogThrottle = LogThrottle::new();
