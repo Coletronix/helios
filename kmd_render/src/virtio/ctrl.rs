@@ -162,7 +162,17 @@ pub(crate) fn sleep_ms(_passive: PassiveLevel, ms: u64) {
 // milliseconds can be up to ~16N of real time. Every budget in this module is
 // nominal for that reason; do not read one as wall clock.
 
-/// Wait on `block` for up to `total_ms`, in adaptive slices (1 ms → 1 s),
+/// Maximum single poll slice in [`wait_block`], in milliseconds.
+///
+/// The KEVENT (ISR -> DPC -> drain -> signal) is the normal wake source; this
+/// slice only bounds how long a lost or delayed level-triggered PCI INTx can
+/// leave a completed entry sitting in the used ring before `wait_block` drains
+/// it opportunistically. Capping at 16 ms instead of 1,000 ms bounds any
+/// missed-IRQ stall to ~16 ms instead of ~1 s while keeping overhead negligible
+/// (~62 ring peeks/s only while a sync wait has already exceeded 16 ms).
+const WAIT_BLOCK_MAX_SLICE_MS: u64 = 16;
+
+/// Wait on `block` for up to `total_ms`, in adaptive slices (1 ms → 16 ms),
 /// opportunistically draining the used ring after each slice so a lost
 /// interrupt costs only slice latency. Returns whether the block completed.
 ///
@@ -226,7 +236,7 @@ fn wait_block(
             return true;
         }
         waited += this_slice;
-        slice = (slice * 2).min(1_000);
+        slice = (slice * 2).min(WAIT_BLOCK_MAX_SLICE_MS);
         // Interrupt-loss tolerance: drain whatever completed.
         let _ = adapter.with_virtio(|v| v.drain_used());
     }
