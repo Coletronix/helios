@@ -1393,9 +1393,10 @@ fn escape_present_stream(
             Err(error) => error.into(),
         },
         HELIOS_PRESENT_STREAM_OP_UNREGISTER => {
+            let mut needs_dpc = false;
             let status = match adapter.with_wddm_notify_lock(|guard| {
                 guard.with_virtio(|order, v| {
-                    v.drain_used();
+                    needs_dpc = v.drain_used();
                     v.unregister_present_stream(order, owner, req.ctx_id, req.cookie)
                 })
             }) {
@@ -1405,7 +1406,7 @@ fn escape_present_stream(
                 Ok(false) => STATUS_INVALID_PARAMETER,
                 Err(error) => error.into(),
             };
-            if status == STATUS_SUCCESS {
+            if status == STATUS_SUCCESS || needs_dpc {
                 crate::ddi::interrupt::request_wddm_completion_dpc(adapter);
             }
             status
@@ -1428,8 +1429,7 @@ fn escape_present_buffer_read(
         Err(status) => return status,
     };
     let req = wire.read();
-    let claim = adapter.with_virtio(|v| {
-        v.drain_used();
+    let claim = crate::virtio::ctrl::with_virtio_drain(adapter, |v| {
         v.claim_present_buffer_read(owner, req.ctx_id, req.cookie, req.resource_id, req.value)
     });
     let mut out = req;

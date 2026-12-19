@@ -149,6 +149,27 @@ impl Budget {
     }
 }
 
+/// Run `f` under `virtio_lock` after opportunistically draining the used ring,
+/// and prompt the completion DPC (outside the lock) if the drain popped any
+/// completion whose WDDM/scanout follow-up lives in `drain_used_and_complete`.
+///
+/// Prevents a delayed or lost INTx from leaving a drained `AsyncVenus`,
+/// `AsyncScanoutBind`, or abandoned `Sync` scanout bind stranded without
+/// notifying VidSch or applying its fast-bind completion.
+pub(crate) fn with_virtio_drain<R>(
+    adapter: &AdapterContext,
+    f: impl FnOnce(&mut super::VirtioGpu) -> R,
+) -> Result<R, crate::error::NotStarted> {
+    let (needs_dpc, out) = adapter.with_virtio(|v| {
+        let needs_dpc = v.drain_used();
+        (needs_dpc, f(v))
+    })?;
+    if needs_dpc {
+        crate::ddi::interrupt::request_wddm_completion_dpc(adapter);
+    }
+    Ok(out)
+}
+
 /// PASSIVE sleep for ~`ms` milliseconds.
 pub(crate) fn sleep_ms(_passive: PassiveLevel, ms: u64) {
     let mut interval: LARGE_INTEGER = unsafe { core::mem::zeroed() };
@@ -238,7 +259,7 @@ fn wait_block(
         waited += this_slice;
         slice = (slice * 2).min(WAIT_BLOCK_MAX_SLICE_MS);
         // Interrupt-loss tolerance: drain whatever completed.
-        let _ = adapter.with_virtio(|v| v.drain_used());
+        let _ = with_virtio_drain(adapter, |_| ());
     }
 }
 
@@ -360,8 +381,7 @@ fn ctrl_roundtrip(
         // `KeBugCheck` inside a DDI on the next iteration.
         let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
         let token: SyncTicket = loop {
-            let res = adapter.with_virtio(move |v| {
-                v.drain_used();
+            let res = with_virtio_drain(adapter, move |v| {
                 let queued = v.enqueue_sync(
                     meta,
                     in0_len,
@@ -423,10 +443,7 @@ fn ctrl_roundtrip(
             // error class. The fake-success half is masked here because all three
             // callers re-validate resp_is_ok on the returned bytes and a zeroed
             // response fails that, but the missing evidence was real.
-            match adapter.with_virtio(|v| {
-                v.drain_used();
-                v.abandon_sync(token, block.as_ptr())
-            }) {
+            match with_virtio_drain(adapter, |v| v.abandon_sync(token, block.as_ptr())) {
                 // The drain already signalled us; the response bytes are valid.
                 Ok(SyncOutcome::AlreadyCompleted) => {}
                 Ok(SyncOutcome::Abandoned) => {
@@ -836,8 +853,7 @@ pub fn resource_flush_async(
         DmaBuffer::new(passive, request.len() + response_len).ok_or(VirtioError::OutOfMemory)?;
     meta.as_mut_slice()[..request.len()].copy_from_slice(request);
 
-    let queued = adapter.with_virtio(move |v| {
-        v.drain_used();
+    let queued = with_virtio_drain(adapter, move |v| {
         v.enqueue_async_control(
             meta,
             request.len(),
@@ -1501,8 +1517,7 @@ fn submit_venus_async_inner(
     let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
     loop {
         let waiter_ref = &space_waiter;
-        let res = adapter.with_virtio(move |v| {
-            v.drain_used();
+        let res = with_virtio_drain(adapter, move |v| {
             let result = match present_stream {
                 Some((stream_owner, cookie, value)) => v.enqueue_async_submit_present_stream(
                     stream_owner,
@@ -1658,8 +1673,7 @@ pub fn submit_venus_async_scanout(
     // to attach it, so it necessarily lands on the ring the drain honours.
     let notify = adapter.scanout_notify(primary_address, ticket);
 
-    display_submit_outcome(adapter.with_virtio(move |v| {
-        v.drain_used();
+    display_submit_outcome(with_virtio_drain(adapter, move |v| {
         v.enqueue_scanout_submit(ctx_id, meta, venus, venus_len, notify)
     }))
 }
@@ -1685,9 +1699,9 @@ pub fn submit_venus_async_present(
     // path above: used-ring retirement still represents GPU completion, but an
     // ordinary app/DWM BLT must not mark the physical scanout dirty or wake the
     // display refresh worker.
-    display_submit_outcome(adapter.with_virtio(move |v| {
-        v.drain_used();
-        match present_buffer_write {
+    display_submit_outcome(with_virtio_drain(
+        adapter,
+        move |v| match present_buffer_write {
             Some(resource_id) => v.enqueue_async_submit_present_buffer(
                 ctx_id,
                 crate::virtio::gpu::SCANOUT_RING_IDX,
@@ -1703,8 +1717,8 @@ pub fn submit_venus_async_present(
                 venus,
                 venus_len,
             ),
-        }
-    }))
+        },
+    ))
 }
 
 /// Legacy inline Present cannot leave the callback and retry asynchronously.
@@ -1719,11 +1733,7 @@ pub fn begin_present_buffer_write_legacy(
     // Nominal 320 ms = roughly 5 s at Windows' common 15.6 ms timer quantum.
     let mut budget = Budget::new(320);
     loop {
-        let state = adapter
-            .with_virtio(|v| {
-                v.drain_used();
-                v.try_begin_present_buffer_write(resource_id)
-            })
+        let state = with_virtio_drain(adapter, |v| v.try_begin_present_buffer_write(resource_id))
             .map_err(|_| VirtioError::DeviceError)?;
         match state {
             crate::virtio::gpu::PresentBufferWriteBegin::Acquired => return Ok(()),
@@ -1750,11 +1760,7 @@ pub fn begin_present_buffer_teardown(
 ) -> Result<(), VirtioError> {
     let mut budget = Budget::new(320);
     loop {
-        let ready = adapter
-            .with_virtio(|v| {
-                v.drain_used();
-                v.begin_present_buffer_teardown(resource_id)
-            })
+        let ready = with_virtio_drain(adapter, |v| v.begin_present_buffer_teardown(resource_id))
             .map_err(|_| VirtioError::DeviceError)?;
         if ready {
             return Ok(());
@@ -1778,8 +1784,7 @@ pub fn submit_venus_async_windowed_blt(
     stream_boundary: u64,
 ) -> Result<u64, VirtioError> {
     let (meta, venus, venus_len) = stage_display_submit(passive, adapter, stream)?;
-    display_submit_outcome(adapter.with_virtio(move |v| {
-        v.drain_used();
+    display_submit_outcome(with_virtio_drain(adapter, move |v| {
         v.enqueue_async_submit_windowed_blt(
             adapter,
             ctx_id,
@@ -1831,10 +1836,8 @@ pub fn wait_fence(
     SyncWaitBlock::with(|block| {
         let mut full_retries = 0u32;
         loop {
-            let prep = adapter.with_virtio(|v| {
-                v.drain_used();
-                v.fence_wait_prepare(fence_id, block.as_ptr())
-            });
+            let prep =
+                with_virtio_drain(adapter, |v| v.fence_wait_prepare(fence_id, block.as_ptr()));
             match prep {
                 Err(_) => return WaitFenceOutcome::Invalid, // transport gone
                 Ok(FenceWaitPrep::Complete) => return WaitFenceOutcome::Complete,
@@ -1880,10 +1883,7 @@ pub fn wait_fence(
         if wait_block(passive, adapter, block, total_ms) {
             return WaitFenceOutcome::Complete;
         }
-        match adapter.with_virtio(|v| {
-            v.drain_used();
-            v.fence_wait_cancel(block.as_ptr())
-        }) {
+        match with_virtio_drain(adapter, |v| v.fence_wait_cancel(block.as_ptr())) {
             Ok(true) => WaitFenceOutcome::Complete,
             Ok(false) => {
                 FENCE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);

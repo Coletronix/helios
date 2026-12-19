@@ -4150,19 +4150,28 @@ impl VirtioGpu {
     /// (token-matched), signal sync/fence waiters, and park the entry for a
     /// PASSIVE reap. The ONLY used-ring consumer (interrupt DPC + opportunistic
     /// callers under the same spinlock).
-    pub fn drain_used(&mut self) {
+    ///
+    /// Returns `true` when any popped completion has follow-up work owned by
+    /// `drain_used_and_complete` (WDDM fence retirement, scanout refresh
+    /// promotion, deferred/completed fast binds, or dead present-stream
+    /// discharge). Opportunistic callers outside the DPC must prompt
+    /// `request_wddm_completion_dpc` after releasing `virtio_lock` so a lost or
+    /// delayed INTx cannot leave those completions stranded.
+    pub fn drain_used(&mut self) -> bool {
         if self.failed {
-            return;
+            return false;
         }
+        let mut needs_dpc = false;
+        let mut popped_async_venus = false;
         loop {
             let Some(token) = self.control.peek_used() else {
-                return;
+                break;
             };
             let Some(idx) = self.inflight.iter().position(|e| e.token == token) else {
                 // A completion we do not track: the ring state is corrupt.
                 DRAIN_BAD_TOKEN.fetch_add(1, Ordering::Relaxed);
                 self.latch_failed_and_fail_inflight();
-                return;
+                break;
             };
             // Rebuild the spans through the SAME producer `add` used, so the
             // two lists cannot drift. The result is copied out so no borrow of
@@ -4180,7 +4189,7 @@ impl VirtioGpu {
             let Some((reads, count, resp)) = spans else {
                 DRAIN_BAD_TOKEN.fetch_add(1, Ordering::Relaxed);
                 self.latch_failed_and_fail_inflight();
-                return;
+                break;
             };
             // SAFETY: exactly the spans `add` was called with; the entry still
             // owns both buffers.
@@ -4191,7 +4200,7 @@ impl VirtioGpu {
             };
             if popped.is_err() {
                 self.latch_failed_and_fail_inflight();
-                return;
+                break;
             }
             self.control_space_epoch = self.control_space_epoch.wrapping_add(1);
             let mut entry = self.inflight.swap_remove(idx);
@@ -4242,6 +4251,7 @@ impl VirtioGpu {
                                     stride: request.stride,
                                     offset: request.offset,
                                 });
+                                needs_dpc = true;
                             }
                         }
                     } else if let Some(bind) = scanout_bind {
@@ -4252,6 +4262,7 @@ impl VirtioGpu {
                             let terminal = self.complete_publication_set(request, bind.seq, false);
                             debug_assert!(terminal, "sync SET error mismatched transaction");
                             self.fast_bind.fast_failure_wake = Some(request);
+                            needs_dpc = true;
                         }
                     }
                     if let Some(block) = waiter {
@@ -4312,6 +4323,7 @@ impl VirtioGpu {
                     // the values; `drain_used_and_complete` applies them one
                     // frame up, with no transport lock held.
                     let set_ok = resp_is_ok(resp_type);
+                    needs_dpc = true;
                     crate::ddi::scanout_timeline::note(
                         crate::ddi::scanout_timeline::kind::FAST_SET_COMPLETE,
                         if set_ok {
@@ -4459,6 +4471,7 @@ impl VirtioGpu {
                     windowed_blt,
                     present_buffer_write,
                 } => {
+                    popped_async_venus = true;
                     ASYNC_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
                     if ring_idx != 0 {
                         RING_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -4617,6 +4630,13 @@ impl VirtioGpu {
                 core::mem::forget(entry);
             }
         }
+        needs_dpc
+            || (popped_async_venus
+                && (!self.wddm_pending.is_empty()
+                    || self.scanout_refresh.earliest().is_some()
+                    || self.fast_bind.deferred_earliest.is_some()
+                    || self.fast_bind.deferred_latest.is_some()
+                    || self.fast_bind.deferred_worker.is_some()))
     }
 
     /// Number of completed entries awaiting a PASSIVE reap.
