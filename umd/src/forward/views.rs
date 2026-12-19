@@ -484,6 +484,7 @@ pub(crate) unsafe extern "system" fn create_srv(
         }
         store_com(h_srv, v);
     });
+    HELIOS_DIAG_SRV_CREATED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) unsafe fn srv_desc(
@@ -649,7 +650,18 @@ pub(crate) unsafe fn srv_desc(
     }
 }
 
+pub(crate) static HELIOS_DIAG_SRV_CREATED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(crate) static HELIOS_DIAG_SRV_DESTROYED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub(crate) unsafe extern "system" fn destroy_srv(_h: Hdevice, h_srv: ddi::D3D10DDI_HSHADERRESOURCEVIEW) {
+    let d = HELIOS_DIAG_SRV_DESTROYED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if d % 64 == 0 && std::env::var_os("HELIOS_DIAG_SRV").is_some() {
+        log_error!(
+            "DIAG srv created={} destroyed={}",
+            HELIOS_DIAG_SRV_CREATED.load(core::sync::atomic::Ordering::Relaxed),
+            d
+        );
+    }
     release_com(h_srv);
 }
 

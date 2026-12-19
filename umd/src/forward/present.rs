@@ -892,7 +892,9 @@ pub(crate) unsafe fn submit_runtime_submission(
     render.NumPatchLocations = 0;
     render.hContext = ctx.handle.as_ptr();
     let trace_start_ns = dev.dxvk.feed_trace_timestamp_ns();
+    let helios_t0 = std::time::Instant::now();
     let hr = render_cb(dev.h_rt_device, &mut render);
+    frame_log_cb_time(0, helios_t0.elapsed());
     if trace_start_ns != 0 {
         let trace_end_ns = dev.dxvk.feed_trace_timestamp_ns();
         dev.dxvk
@@ -1005,7 +1007,9 @@ pub(crate) unsafe fn submit_runtime_present_then_call(
     }
 
     let trace_start_ns = dev.dxvk.feed_trace_timestamp_ns();
+    let helios_t0 = std::time::Instant::now();
     let hr = present_cb(dev.h_rt_device, callback_args);
+    frame_log_cb_time(1, helios_t0.elapsed());
     if trace_start_ns != 0 {
         let trace_end_ns = dev.dxvk.feed_trace_timestamp_ns();
         dev.dxvk
@@ -1272,7 +1276,14 @@ pub(crate) unsafe fn finish_present(
 /// DXGI provides both handles, then flush submitted GPU work.
 pub(crate) unsafe extern "system" fn dxgi_present(arg: *mut ddi::DXGI_DDI_ARG_PRESENT) -> i32 {
     probe_entry_attempt(PresentBoundaryEntry::Present);
-    dxgi_present_impl(arg, PresentBoundaryEntry::Present)
+    let helios_t0 = std::time::Instant::now();
+    let hr = dxgi_present_impl(arg, PresentBoundaryEntry::Present);
+    frame_log_cb_time(2, helios_t0.elapsed());
+    if !arg.is_null() {
+        frame_log_present(dxgi_device_handle((*arg).hDevice));
+        perform_amortized_processing(dxgi_device_handle((*arg).hDevice));
+    }
+    hr
 }
 
 /// The common implementation for an ordinary Present and a one-surface
@@ -2360,6 +2371,17 @@ pub(crate) unsafe extern "system" fn dxgi_get_mpo_group_caps(
 pub(crate) unsafe extern "system" fn dxgi_present_mpo(
     arg: *mut ddi::DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY,
 ) -> i32 {
+    let hr = dxgi_present_mpo_inner(arg);
+    if !arg.is_null() {
+        frame_log_present(dxgi_device_handle((*arg).hDevice));
+        perform_amortized_processing(dxgi_device_handle((*arg).hDevice));
+    }
+    hr
+}
+
+unsafe fn dxgi_present_mpo_inner(
+    arg: *mut ddi::DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY,
+) -> i32 {
     probe_entry_attempt(PresentBoundaryEntry::Mpo);
     if arg.is_null() {
         probe_early_refusal(PresentBoundaryEntry::Mpo, "null MPO argument");
@@ -2515,6 +2537,15 @@ pub(crate) unsafe extern "system" fn dxgi_reserved_unsupported(_arg: *mut c_void
 }
 
 pub(crate) unsafe extern "system" fn dxgi_present1(arg: *mut ddi::DXGI_DDI_ARG_PRESENT1) -> i32 {
+    let hr = dxgi_present1_inner(arg);
+    if !arg.is_null() {
+        frame_log_present(dxgi_device_handle((*arg).hDevice));
+        perform_amortized_processing(dxgi_device_handle((*arg).hDevice));
+    }
+    hr
+}
+
+unsafe fn dxgi_present1_inner(arg: *mut ddi::DXGI_DDI_ARG_PRESENT1) -> i32 {
     if arg.is_null() {
         probe_early_refusal(
             PresentBoundaryEntry::Present1Multi,

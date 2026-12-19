@@ -458,6 +458,142 @@ pub(crate) unsafe fn set_runtime_error(h: Hdevice, hr: i32) {
     }
 }
 
+/// Let the D3D11 runtime run its amortized work (chiefly its deferred-destruction
+/// list) via the corelayer `pfnPerformAmortizedProcessingCb`.
+///
+/// The runtime defers DestroyResource/Destroy*View for any object that was
+/// ever bound to the immediate context until the driver flushes. A native UMD
+/// flushes its command buffer (and calls this) at least once per Present; this
+/// UMD forwards to DXVK, which flushes on its own, so the runtime never got the
+/// chance: every texture/SRV an app bound and then released stayed alive until
+/// process exit (measured: +1 SRV/texture per create-bind-release cycle, ~1GB/s
+/// of device memory with 16MB textures; an explicit ID3D11DeviceContext::Flush
+/// freed them). Call only from an immediate-context DDI on the device's own
+/// thread, with no driver locks held: the runtime re-enters our Destroy* DDIs.
+/// `HELIOS_AMORTIZE=0` disables it.
+pub(crate) unsafe fn perform_amortized_processing(h: Hdevice) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("HELIOS_AMORTIZE").map_or(true, |v| v != "0")) {
+        return;
+    }
+    let Some(DrvHandle::Device(dev)) = drv_handle(h) else {
+        return;
+    };
+    if dev.um_callbacks.is_null() {
+        return;
+    }
+    // Every negotiated interface is >= D3D11.0, whose corelayer callback table
+    // already carries pfnPerformAmortizedProcessingCb.
+    let cb = &*(dev.um_callbacks as *const ddi::D3D11DDI_CORELAYER_DEVICECALLBACKS);
+    if let Some(f) = cb.pfnPerformAmortizedProcessingCb {
+        f(ddi::D3D10DDI_HRTCORELAYER {
+            handle: dev.h_rt_core_layer,
+        });
+    }
+}
+
+/// Accumulated time in present-path runtime callbacks (0 = pfnRenderCb,
+/// 1 = pfnPresentCb, 2 = whole DXGI Present DDI), reported by the frame log.
+pub(crate) static FRAME_LOG_CB_NS: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+pub(crate) static FRAME_LOG_CB_MAX_NS: [core::sync::atomic::AtomicU64; 3] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+pub(crate) fn frame_log_cb_time(which: usize, d: std::time::Duration) {
+    let ns = d.as_nanos() as u64;
+    FRAME_LOG_CB_NS[which].fetch_add(ns, core::sync::atomic::Ordering::Relaxed);
+    FRAME_LOG_CB_MAX_NS[which].fetch_max(ns, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Opt-in per-process present-interval log, for measuring stutter in apps whose
+/// presents bypass DXVK's swapchain (PresentMon and the DXVK HUD see nothing on
+/// Helios). Enabled while `C:\ProgramData\Helios\framelog.on` exists at the
+/// first present; writes `C:\ProgramData\Helios\frames-<pid>.log` with a
+/// per-second summary per device and one line per interval > 25ms.
+pub(crate) unsafe fn frame_log_present(h: Hdevice) {
+    use std::io::Write;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    struct Dev {
+        last: Option<Instant>,
+        sec_start: Instant,
+        dts: Vec<f32>,
+    }
+    struct Log {
+        file: std::fs::File,
+        devs: std::collections::HashMap<usize, Dev>,
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LOG: std::sync::Mutex<Option<Log>> = std::sync::Mutex::new(None);
+    if !*ENABLED.get_or_init(|| std::path::Path::new(r"C:\ProgramData\Helios\framelog.on").exists()) {
+        return;
+    }
+    fn stamp() -> String {
+        let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let s = d.as_secs() % 86400;
+        format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, d.subsec_millis())
+    }
+    let now = Instant::now();
+    let Ok(mut guard) = LOG.lock() else {
+        return;
+    };
+    if guard.is_none() {
+        let path = format!(r"C:\ProgramData\Helios\frames-{}.log", std::process::id());
+        let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+            return;
+        };
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let _ = writeln!(file, "{} framelog start exe={}", stamp(), exe);
+        *guard = Some(Log { file, devs: std::collections::HashMap::new() });
+    }
+    let Some(log) = guard.as_mut() else {
+        return;
+    };
+    let key = h.pDrvPrivate as usize;
+    let dev = log.devs.entry(key).or_insert_with(|| Dev {
+        last: None,
+        sec_start: now,
+        dts: Vec::with_capacity(512),
+    });
+    if let Some(last) = dev.last {
+        let dt = now.duration_since(last).as_secs_f32() * 1000.0;
+        dev.dts.push(dt);
+        if dt > 25.0 {
+            let _ = writeln!(log.file, "{} HITCH dev=0x{:x} dt={:.1}ms", stamp(), key, dt);
+        }
+    }
+    dev.last = Some(now);
+    if now.duration_since(dev.sec_start).as_secs_f32() >= 1.0 && !dev.dts.is_empty() {
+        let mut v = std::mem::take(&mut dev.dts);
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+        let n = v.len();
+        let pct = |p: f32| v[((n - 1) as f32 * p) as usize];
+        let slow = v.iter().filter(|&&x| x > 25.0).count();
+        let sum: f32 = v.iter().sum();
+        let cb = |i: usize| {
+            let t = FRAME_LOG_CB_NS[i].swap(0, core::sync::atomic::Ordering::Relaxed);
+            let m = FRAME_LOG_CB_MAX_NS[i].swap(0, core::sync::atomic::Ordering::Relaxed);
+            (t as f64 / 1e6 / n as f64, m as f64 / 1e6)
+        };
+        let (r_avg, r_max) = cb(0);
+        let (p_avg, p_max) = cb(1);
+        let (d_avg, d_max) = cb(2);
+        let line = format!(
+            "{} dev=0x{:x} n={} fps={:.1} p50={:.2} p99={:.2} max={:.1} >25ms={} | present ddi avg={:.2} max={:.1} renderCb avg={:.2} max={:.1} presentCb avg={:.2} max={:.1}",
+            stamp(), key, n, n as f32 * 1000.0 / sum.max(1.0), pct(0.5), pct(0.99), v[n - 1], slow,
+            d_avg, d_max, r_avg, r_max, p_avg, p_max
+        );
+        let _ = writeln!(log.file, "{line}");
+        dev.sec_start = now;
+        v.clear();
+        dev.dts = v;
+    }
+}
+
 /// The D3D11 context this handle records on, borrowed: the bridge's immediate
 /// context for a device handle, the DC's own DXVK deferred COM context for a
 /// deferred-context handle. Every context forwarder resolves through this, so
